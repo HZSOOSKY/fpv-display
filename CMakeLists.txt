@@ -9,6 +9,7 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 option(FPV_BUILD_CLI_TOOLS "Also build kepyur desktop CLI tools (kp_live, kp_replay)" ON)
+option(FPV_FETCH_SDL3 "Fetch SDL3 via FetchContent if not installed on the system" OFF)
 
 set(KEPYUR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/kepyur")
 set(WSDR_DIR "${KEPYUR_DIR}/third_party/wifi-sdr")
@@ -25,7 +26,33 @@ endif()
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
+
+# Locate SDL3: prefer CMake config (vcpkg / custom install), then pkg-config (Homebrew / Linux), then optional FetchContent.
+find_package(SDL3 CONFIG QUIET)
+if(TARGET SDL3::SDL3)
+  set(FPV_SDL3_TARGET SDL3::SDL3)
+else()
+  pkg_check_modules(SDL3 QUIET IMPORTED_TARGET sdl3)
+  if(TARGET PkgConfig::SDL3)
+    set(FPV_SDL3_TARGET PkgConfig::SDL3)
+  elseif(FPV_FETCH_SDL3)
+    include(FetchContent)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      SDL3
+      GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+      GIT_TAG release-3.2.10
+      GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(SDL3)
+    set(FPV_SDL3_TARGET SDL3::SDL3)
+  else()
+    message(FATAL_ERROR
+      "SDL3 not found. Install SDL3 (e.g. 'brew install sdl3') or pass -DFPV_FETCH_SDL3=ON.")
+  endif()
+endif()
 
 # ---- 1. devourer (RTL8822B / 8822C / 8822E only) ----
 foreach(opt JAGUAR1 8814 JAGUAR2_8821C 8733B KESTREL_8852B KESTREL_8852C)
@@ -164,6 +191,9 @@ set_source_files_properties("${PATCHED_WATCH_ANALOG}" PROPERTIES
 if(APPLE)
   set_source_files_properties("${PATCHED_RADIO}" PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos_compat.h;-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
+elseif(WIN32)
+  set_source_files_properties("${PATCHED_RADIO}" PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/win32_compat.h;-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
 else()
   set_source_files_properties("${PATCHED_RADIO}" PROPERTIES
     COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
@@ -179,7 +209,7 @@ add_executable(fpv-display
   src/usb_devices.cpp
 )
 target_include_directories(fpv-display PRIVATE src)
-target_link_libraries(fpv-display PRIVATE kepyur_radio PkgConfig::SDL3 ZLIB::ZLIB Threads::Threads)
+target_link_libraries(fpv-display PRIVATE kepyur_radio ${FPV_SDL3_TARGET} ZLIB::ZLIB Threads::Threads)
 target_compile_options(fpv-display PRIVATE -O2 -Wall -Wextra)
 
 # ---- 7. Optional CLI diagnostic tools ----

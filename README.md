@@ -102,6 +102,10 @@ open "build/FPV Display.app"
 | `O` | アダプタ再オープン（接続エラー時） |
 | `Q` / `Esc` | 終了 |
 
+## マルチプラットフォーム対応 & CI
+
+macOS を主眼としつつ、Linux（udev ルール + `rtw88_8822bu` ブラックリスト）および Windows（Zadig WinUSB + MSYS2 MinGW64）でのビルドにも対応しています。詳細は [docs/setup-platforms.md](docs/setup-platforms.md) を参照してください。
+
 ## ライセンス
 
 **GPL-2.0-only**（[LICENSE](LICENSE)）— `gilankpam/kepyur`、`snokvist/wifi-sdr`、`OpenIPC/devourer` に準拠します。

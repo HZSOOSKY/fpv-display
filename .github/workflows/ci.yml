@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize nested submodules
+        run: |
+          git submodule update --init third_party/kepyur
+          git -C third_party/kepyur submodule update --init third_party/wifi-sdr
+          git -C third_party/kepyur/third_party/wifi-sdr submodule update --init external/devourer
+
+      - name: Install Homebrew dependencies
+        run: brew install cmake pkg-config libusb sdl3 ffmpeg
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Run unit tests
+        run: ctest --test-dir build -R fpv_unit_tests --output-on-failure
+
+      - name: Package macOS .app bundle
+        run: |
+          ./scripts/build-macos-app.sh
+          codesign --verify --deep --strict "build/FPV Display.app"
+          ditto -c -k --sequesterRsrc --keepParent "build/FPV Display.app" build/FPV-Display-macOS-arm64.zip
+
+      - name: Upload macOS .app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FPV-Display-macOS-arm64
+          path: build/FPV-Display-macOS-arm64.zip
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize nested submodules
+        run: |
+          git submodule update --init third_party/kepyur
+          git -C third_party/kepyur submodule update --init third_party/wifi-sdr
+          git -C third_party/kepyur/third_party/wifi-sdr submodule update --init external/devourer
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake pkg-config libusb-1.0-0-dev zlib1g-dev \
+            binutils-mipsel-linux-gnu xxd ffmpeg \
+            libx11-dev libxext-dev libxrandr-dev libxi-dev libxfixes-dev \
+            libxcursor-dev libxss-dev libwayland-dev libxkbcommon-dev libgl-dev
+
+      - name: Configure and build (with local MIPS16e2 assembly)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFPV_FETCH_SDL3=ON
+          cmake --build build -j
+
+      - name: Verify pre-generated MIPS16e2 headers match fresh assembly
+        run: |
+          diff -u generated/wsdr_fw/stream8822b.h build/wsdr_fw/stream8822b.h
+          diff -u generated/wsdr_fw/stream8822c.h build/wsdr_fw/stream8822c.h
+
+      - name: Run unit tests
+        run: ctest --test-dir build -R fpv_unit_tests --output-on-failure
