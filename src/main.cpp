@@ -180,6 +180,8 @@ bool parse_args(int argc, char **argv, AppOptions &opt) {
       opt.reset_config = true;
     } else if (k == "-v") {
       opt.verbose = true;
+    } else if (k.rfind("-psn_", 0) == 0) {
+      // Ignore macOS LaunchServices process serial number argument when launched from .app bundle.
     } else {
       std::fprintf(stderr, "error: unknown option: %s\n", k.c_str());
       print_usage(argv[0]);

@@ -41,6 +41,15 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
+### 5. macOS `.app` バンドル化（任意）
+
+Finder や Spotlight からダブルクリック起動できる自己完結型 `.app`（`SDL3` / `libusb` 同梱・アイコン付き）を作成できます：
+
+```bash
+./scripts/build-macos-app.sh
+open "build/FPV Display.app"
+```
+
 ## 使い方
 
 ```bash
