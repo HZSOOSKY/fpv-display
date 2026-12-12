@@ -1,0 +1,9 @@
+build/
+.DS_Store
+*.cs16
+*.raw
+rec/
+rec-*.json
+recordings/
+*.app/
+
