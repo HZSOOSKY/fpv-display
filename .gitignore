@@ -6,4 +6,5 @@ rec/
 rec-*.json
 recordings/
 *.app/
+*.dmg
 
