@@ -44,7 +44,14 @@ cmake --build build -j
 ## 使い方
 
 ```bash
-# 自動スキャンして検出されたアナログ VTX を表示（デフォルト）
+# 接続中の対応 USB アダプターを一覧表示
+./build/fpv-display --list-devices
+
+# 複数アダプター接続時に特定のアダプターを指定して起動
+./build/fpv-display --device 0
+./build/fpv-display --bus 2 --port 2.2
+
+# 自動スキャンして検出されたアナログ VTX を表示（初回起動時／前回 CH がある場合は自動復元）
 ./build/fpv-display
 
 # チャンネル名または周波数（MHz）を直接指定して表示

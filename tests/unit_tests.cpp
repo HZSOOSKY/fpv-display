@@ -12,6 +12,7 @@
 #include "config.h"
 #include "recorder.h"
 #include "status_parse.h"
+#include "usb_devices.h"
 
 static void test_channels() {
   double mhz = 0;
@@ -174,12 +175,34 @@ static void test_user_config() {
   fs::remove_all(cfg_path.parent_path(), ec);
 }
 
+static void test_usb_adapter_formatting() {
+  assert(fpv::known_adapter_model(0x2357, 0x0138, 0xb812) == "TP-Link Archer T3U Plus");
+  assert(fpv::known_adapter_model(0x2357, 0x0115, 0xb812) == "TP-Link Archer T4U v3");
+  assert(fpv::known_adapter_model(0x0bda, 0xb812, 0xb812) == "Realtek RTL8812BU Generic");
+  fpv::UsbAdapterInfo info;
+  info.index = 0;
+  info.vid = 0x2357;
+  info.pid = 0x0138;
+  info.rtl_pid = 0xb812;
+  info.bus = 2;
+  info.port = "2.2";
+  info.superspeed = true;
+  info.chip_name = "RTL8822BU (8812BU)";
+  info.model_name = "TP-Link Archer T3U Plus";
+  info.continuous_video_capable = true;
+  const std::string line = fpv::format_usb_adapter(info);
+  assert(line.find("TP-Link Archer T3U Plus") != std::string::npos);
+  assert(line.find("2357:0138") != std::string::npos);
+  assert(line.find("USB 3 SuperSpeed") != std::string::npos);
+}
+
 int main() {
   test_channels();
   test_status_parse_analog();
   test_status_parse_hdz_and_scan();
   test_png_and_dvr();
   test_user_config();
+  test_usb_adapter_formatting();
   std::printf("fpv_unit_tests: all checks passed\n");
   return 0;
 }

@@ -3,7 +3,6 @@
 // using TP-Link Archer T3U Plus and compatible Realtek RTL8812BU/8822BU USB Wi-Fi adapters.
 
 #include <SDL3/SDL.h>
-#include <libusb.h>
 
 #include <algorithm>
 #include <atomic>
@@ -28,7 +27,7 @@
 #include "receiver.h"
 #include "recorder.h"
 #include "status_parse.h"
-#include "usbmode.h"
+#include "usb_devices.h"
 
 namespace {
 
@@ -64,64 +63,12 @@ struct AppOptions {
   bool verbose = false;
   bool auto_usb3 = true;
   bool reset_config = false;
+  bool list_devices = false;
+  int device_index = -1;
+  int usb_bus = -1;
+  std::string usb_port;
   std::string output_dir;
 };
-
-// Cold-plugged RTL8822BU adapters often enumerate at USB 2 (480 Mbps) on macOS.
-// Request a one-shot USB 2 -> USB 3 switch via register write and wait for re-enumeration.
-void try_switch_to_usb3() {
-  libusb_context *ctx = nullptr;
-  if (libusb_init(&ctx) != 0) return;
-
-  auto find_adapter = [&](int &bus, std::string &port, int &speed) -> bool {
-    libusb_device **list = nullptr;
-    const ssize_t n = libusb_get_device_list(ctx, &list);
-    bool found = false;
-    for (ssize_t i = 0; i < n; i++) {
-      libusb_device_descriptor dd{};
-      if (libusb_get_device_descriptor(list[i], &dd) == 0 &&
-          wsdr::realtek_pid(dd.idVendor, dd.idProduct) == wsdr::kPid8812bu) {
-        bus = libusb_get_bus_number(list[i]);
-        uint8_t p[8];
-        const int plen = libusb_get_port_numbers(list[i], p, sizeof(p));
-        port.clear();
-        for (int j = 0; j < plen; j++) port += (j ? "." : "") + std::to_string(p[j]);
-        speed = libusb_get_device_speed(list[i]);
-        found = true;
-        break;
-      }
-    }
-    if (list) libusb_free_device_list(list, 1);
-    return found;
-  };
-
-  int bus = -1, speed = 0;
-  std::string port;
-  if (find_adapter(bus, port, speed) && speed < LIBUSB_SPEED_SUPER) {
-    std::string detail;
-    KP_LOGI("usbmode: RTL8822BU detected at USB 2 (bus %d port %s); requesting USB 3 switch...", bus, port.c_str());
-    const auto res = wsdr::request_usb3(wsdr::kPid8812bu, bus, port, &detail, /*force=*/true);
-    KP_LOGI("usbmode: switch result=%s %s", wsdr::usb3_switch_name(res), detail.c_str());
-    if (res == wsdr::Usb3Switch::Requested) {
-      // Wait for disconnect + re-enumeration (typically 1-3 s on macOS).
-      std::this_thread::sleep_for(std::chrono::milliseconds(800));
-      for (int attempt = 0; attempt < 30; attempt++) {
-        int nb = -1, ns = 0;
-        std::string np;
-        if (find_adapter(nb, np, ns)) {
-          KP_LOGI("usbmode: re-enumerated at bus %d port %s (%s)", nb, np.c_str(),
-                  ns >= LIBUSB_SPEED_SUPER ? "USB 3 SuperSpeed" : "USB 2 HighSpeed");
-          break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-      }
-      // Small settle pause after OS registration
-      std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    }
-  }
-
-  libusb_exit(ctx);
-}
 
 void print_usage(const char *prog) {
   std::fprintf(stderr,
@@ -138,6 +85,9 @@ void print_usage(const char *prog) {
                "  --rate <20|40>              Analog sample rate in MS/s (default: 40 for cleaner FM edges)\n"
                "  --fullscreen                Start in fullscreen mode\n"
                "  --no-hud                    Hide HUD overlay initially\n"
+               "  --list-devices              List connected compatible USB adapters and exit\n"
+               "  --device <index>            Open the N-th adapter from --list-devices\n"
+               "  --bus <N> --port <P>        Open a specific USB bus and port path (e.g. --bus 2 --port 2.2)\n"
                "  --no-usb3-switch            Skip automatic USB 2 -> USB 3 mode switch\n"
                "  --output-dir <DIR>          Directory for DVR MP4 & PNG screenshots\n"
                "  --reset-config              Ignore saved user preferences on startup\n"
@@ -214,6 +164,14 @@ bool parse_args(int argc, char **argv, AppOptions &opt) {
       opt.fullscreen = true;
     } else if (k == "--no-hud") {
       opt.hud_visible = false;
+    } else if (k == "--list-devices") {
+      opt.list_devices = true;
+    } else if (k == "--device" && i + 1 < argc) {
+      opt.device_index = std::atoi(argv[++i]);
+    } else if (k == "--bus" && i + 1 < argc) {
+      opt.usb_bus = std::atoi(argv[++i]);
+    } else if (k == "--port" && i + 1 < argc) {
+      opt.usb_port = argv[++i];
     } else if (k == "--no-usb3-switch") {
       opt.auto_usb3 = false;
     } else if (k == "--output-dir" && i + 1 < argc) {
@@ -306,6 +264,20 @@ int main(int argc, char **argv) {
   }
 
   if (!parse_args(argc, argv, opt)) return 2;
+
+  if (opt.list_devices) {
+    const auto devs = fpv::list_usb_adapters();
+    if (devs.empty()) {
+      std::printf("No compatible Realtek 88x2 USB adapters found.\n");
+      std::printf("Supported: TP-Link Archer T3U Plus (2357:0138), T3U (2357:012d), T4U v3 (2357:0115),\n");
+      std::printf("           Generic RTL8812BU (0bda:b812), experimental RTL8812CU (0bda:c812) / EU (0bda:a81a).\n");
+      return 1;
+    }
+    for (const auto &d : devs) {
+      std::printf("%s\n", fpv::format_usb_adapter(d).c_str());
+    }
+    return 0;
+  }
 
   kp::set_log_debug(opt.verbose);
 
@@ -402,6 +374,7 @@ int main(int argc, char **argv) {
   std::atomic<bool> open_done{false};
   std::mutex open_err_m;
   std::string open_err_text;
+  std::string open_adapter_name;
   std::thread open_thread;
 
   auto start_open = [&]() {
@@ -413,7 +386,50 @@ int main(int argc, char **argv) {
     hud.open_error.clear();
     open_thread = std::thread([&]() {
       try {
-        if (opt.auto_usb3) try_switch_to_usb3();
+        const auto devs = fpv::list_usb_adapters();
+        fpv::UsbAdapterInfo chosen;
+        bool has_chosen = false;
+        if (opt.usb_bus >= 0 || !opt.usb_port.empty()) {
+          for (const auto &d : devs) {
+            if ((opt.usb_bus < 0 || d.bus == opt.usb_bus) &&
+                (opt.usb_port.empty() || d.port == opt.usb_port)) {
+              chosen = d;
+              has_chosen = true;
+              break;
+            }
+          }
+          if (!has_chosen) {
+            throw std::runtime_error("requested USB bus/port adapter not found (run --list-devices)");
+          }
+        } else if (opt.device_index >= 0) {
+          if (opt.device_index >= static_cast<int>(devs.size())) {
+            throw std::runtime_error("requested --device index out of range (run --list-devices)");
+          }
+          chosen = devs[static_cast<size_t>(opt.device_index)];
+          has_chosen = true;
+        } else if (!devs.empty()) {
+          // Prefer a continuous-video-capable RTL8822BU adapter over experimental USB2-only CU/EU chips.
+          chosen = devs[0];
+          for (const auto &d : devs) {
+            if (d.continuous_video_capable) {
+              chosen = d;
+              break;
+            }
+          }
+          has_chosen = true;
+        }
+
+        if (has_chosen) {
+          if (opt.auto_usb3) {
+            fpv::UsbAdapterInfo updated;
+            if (fpv::ensure_adapter_usb3(chosen, &updated)) chosen = updated;
+          }
+          fpv_set_target_usb(chosen.rtl_pid, chosen.bus, chosen.port);
+          std::lock_guard<std::mutex> lk(open_err_m);
+          open_adapter_name = chosen.model_name + (chosen.superspeed ? " (USB 3)" : " (USB 2)");
+        } else {
+          fpv_set_target_usb(wsdr::kPid8812bu, -1, {});
+        }
         radio.open(-1);
         radio.set_diversity(opt.diversity);
         radio.set_gain(opt.gain_db);
@@ -583,10 +599,19 @@ int main(int argc, char **argv) {
     // Check async open completion
     if (open_done.exchange(false)) {
       hud.opening = false;
-      std::lock_guard<std::mutex> lk(open_err_m);
-      hud.open_error = open_err_text;
+      std::string adapter_lbl;
+      {
+        std::lock_guard<std::mutex> lk(open_err_m);
+        hud.open_error = open_err_text;
+        adapter_lbl = open_adapter_name;
+      }
       if (hud.open_error.empty()) {
-        show_toast("Adapter ready");
+        if (!adapter_lbl.empty()) {
+          SDL_SetWindowTitle(window, ("FPV Display — " + adapter_lbl).c_str());
+          show_toast("Ready: " + adapter_lbl, 2600);
+        } else {
+          show_toast("Adapter ready");
+        }
       }
     }
 

@@ -125,18 +125,27 @@ else()
   set(CORES_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/cores_platform.cpp")
 endif()
 
-# Inject smooth_lines runtime toggle into a build-dir copy of watch_analog.cpp so third_party/kepyur stays untouched.
+# Inject smooth_lines & USB target hooks into build-dir copies so third_party/kepyur stays untouched.
 file(READ "${KEPYUR_DIR}/native/radio/watch_analog.cpp" _WATCH_ANALOG_SRC)
 string(REPLACE
   ".comb = _watch_comb.load(), .strips = _strips.load()"
   ".comb = _watch_comb.load(), .smooth_lines = fpv_smooth_lines_enabled(), .strips = _strips.load()"
   _WATCH_ANALOG_PATCHED "${_WATCH_ANALOG_SRC}")
 set(PATCHED_WATCH_ANALOG "${CMAKE_CURRENT_BINARY_DIR}/patched/watch_analog.cpp")
+
+file(READ "${KEPYUR_DIR}/native/radio/radio.cpp" _RADIO_SRC)
+string(REPLACE
+  "rx->open(wsdr::kPid8812bu, s, -1, {}, fd);"
+  "rx->open(fpv_target_usb_pid(), s, fpv_target_usb_bus(), fpv_target_usb_port(), fd);"
+  _RADIO_PATCHED "${_RADIO_SRC}")
+set(PATCHED_RADIO "${CMAKE_CURRENT_BINARY_DIR}/patched/radio.cpp")
+
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/patched")
 file(CONFIGURE OUTPUT "${PATCHED_WATCH_ANALOG}" CONTENT "${_WATCH_ANALOG_PATCHED}" @ONLY)
+file(CONFIGURE OUTPUT "${PATCHED_RADIO}" CONTENT "${_RADIO_PATCHED}" @ONLY)
 
 add_library(kepyur_radio STATIC
-  "${KEPYUR_DIR}/native/radio/radio.cpp"
+  "${PATCHED_RADIO}"
   "${PATCHED_WATCH_ANALOG}"
   "${KEPYUR_DIR}/native/radio/watch_hdz.cpp"
   "${KEPYUR_DIR}/native/radio/rules.cpp"
@@ -153,8 +162,11 @@ target_compile_options(kepyur_radio PRIVATE -O2 -Wall -Wextra)
 set_source_files_properties("${PATCHED_WATCH_ANALOG}" PROPERTIES
   COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
 if(APPLE)
-  set_source_files_properties("${KEPYUR_DIR}/native/radio/radio.cpp" PROPERTIES
-    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos_compat.h")
+  set_source_files_properties("${PATCHED_RADIO}" PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/macos_compat.h;-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
+else()
+  set_source_files_properties("${PATCHED_RADIO}" PROPERTIES
+    COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
 endif()
 
 # ---- 6. fpv-display (SDL3 Native macOS / Cross-platform FPV Viewer) ----
@@ -164,6 +176,7 @@ add_executable(fpv-display
   src/status_parse.cpp
   src/recorder.cpp
   src/config.cpp
+  src/usb_devices.cpp
 )
 target_include_directories(fpv-display PRIVATE src)
 target_link_libraries(fpv-display PRIVATE kepyur_radio PkgConfig::SDL3 ZLIB::ZLIB Threads::Threads)
@@ -191,8 +204,9 @@ add_executable(fpv_unit_tests
   src/status_parse.cpp
   src/recorder.cpp
   src/config.cpp
+  src/usb_devices.cpp
 )
 target_include_directories(fpv_unit_tests PRIVATE src)
-target_link_libraries(fpv_unit_tests PRIVATE ZLIB::ZLIB Threads::Threads)
+target_link_libraries(fpv_unit_tests PRIVATE kepyur_radio ZLIB::ZLIB Threads::Threads)
 target_compile_options(fpv_unit_tests PRIVATE -O2 -Wall -Wextra -UNDEBUG)
 add_test(NAME fpv_unit_tests COMMAND fpv_unit_tests)
