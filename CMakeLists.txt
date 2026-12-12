@@ -163,6 +163,7 @@ add_executable(fpv-display
   src/hud.cpp
   src/status_parse.cpp
   src/recorder.cpp
+  src/config.cpp
 )
 target_include_directories(fpv-display PRIVATE src)
 target_link_libraries(fpv-display PRIVATE kepyur_radio PkgConfig::SDL3 ZLIB::ZLIB Threads::Threads)
@@ -189,6 +190,7 @@ add_executable(fpv_unit_tests
   tests/unit_tests.cpp
   src/status_parse.cpp
   src/recorder.cpp
+  src/config.cpp
 )
 target_include_directories(fpv_unit_tests PRIVATE src)
 target_link_libraries(fpv_unit_tests PRIVATE ZLIB::ZLIB Threads::Threads)

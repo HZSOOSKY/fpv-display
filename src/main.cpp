@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "channels.h"
+#include "config.h"
 #include "hud.h"
 #include "log.h"
 #include "picture_hooks.h"
@@ -62,6 +63,7 @@ struct AppOptions {
   bool fullscreen = false;
   bool verbose = false;
   bool auto_usb3 = true;
+  bool reset_config = false;
   std::string output_dir;
 };
 
@@ -138,6 +140,7 @@ void print_usage(const char *prog) {
                "  --no-hud                    Hide HUD overlay initially\n"
                "  --no-usb3-switch            Skip automatic USB 2 -> USB 3 mode switch\n"
                "  --output-dir <DIR>          Directory for DVR MP4 & PNG screenshots\n"
+               "  --reset-config              Ignore saved user preferences on startup\n"
                "  -v                          Verbose radio/DSP logging to stderr\n"
                "  -h, --help                  Show this help\n",
                prog);
@@ -215,6 +218,8 @@ bool parse_args(int argc, char **argv, AppOptions &opt) {
       opt.auto_usb3 = false;
     } else if (k == "--output-dir" && i + 1 < argc) {
       opt.output_dir = argv[++i];
+    } else if (k == "--reset-config") {
+      opt.reset_config = true;
     } else if (k == "-v") {
       opt.verbose = true;
     } else {
@@ -262,7 +267,44 @@ SDL_FRect fit_aspect(int win_w, int win_h, float aspect) {
 }  // namespace
 
 int main(int argc, char **argv) {
+  bool skip_saved = false;
+  for (int i = 1; i < argc; i++) {
+    if (std::string(argv[i]) == "--reset-config") skip_saved = true;
+    if (std::string(argv[i]) == "-h" || std::string(argv[i]) == "--help") {
+      print_usage(argv[0]);
+      return 0;
+    }
+  }
+
+  std::string config_path;
+  if (char *pref = SDL_GetPrefPath("fpv-display", "fpv-display")) {
+    config_path = (std::filesystem::path(pref) / "config.ini").string();
+    SDL_free(pref);
+  }
+
   AppOptions opt;
+  if (!skip_saved && !config_path.empty()) {
+    fpv::UserConfig saved;
+    if (fpv::load_user_config(config_path, saved)) {
+      if (saved.has_last_channel) {
+        opt.start_mode = "watch";
+        opt.watch_mhz = saved.last_mhz;
+        opt.ch_ref = fpv::nearest_channel_ref(saved.last_mhz);
+      }
+      opt.kind = (saved.last_kind == "hdzero") ? kp::Kind::Hdz : kp::Kind::Analog;
+      opt.diversity = saved.diversity == "one"    ? kp::Diversity::One
+                      : saved.diversity == "best" ? kp::Diversity::Best
+                                                  : kp::Diversity::Combine;
+      opt.comb = saved.comb;
+      opt.smooth_lines = saved.smooth_lines;
+      opt.undc = saved.undc;
+      opt.strips = saved.strips;
+      opt.rate_msps = saved.rate_msps;
+      opt.gain_db = saved.gain_auto ? kp::Radio::kGainAuto : saved.gain_db;
+      opt.hud_visible = saved.hud_visible;
+    }
+  }
+
   if (!parse_args(argc, argv, opt)) return 2;
 
   kp::set_log_debug(opt.verbose);
@@ -364,8 +406,7 @@ int main(int argc, char **argv) {
 
   auto start_open = [&]() {
     if (opening_flag.load()) return;
-    dvr.stop();
-  if (open_thread.joinable()) open_thread.join();
+    if (open_thread.joinable()) open_thread.join();
     opening_flag = true;
     open_done = false;
     hud.opening = true;
@@ -414,6 +455,27 @@ int main(int argc, char **argv) {
   fpv::ChannelRef cur_ref = opt.ch_ref;
   double cur_gain = opt.gain_db;
   bool running = true;
+  std::vector<fpv::HudHitBox> hit_boxes;
+
+  auto persist_config = [&]() {
+    if (config_path.empty()) return;
+    fpv::UserConfig cfg;
+    cfg.has_last_channel = (hud.manual_mhz >= 5080.0 && hud.manual_mhz <= 6165.0);
+    cfg.last_mhz = hud.manual_mhz;
+    cfg.last_kind = (hud.manual_kind == kp::Kind::Hdz) ? "hdzero" : "analog";
+    cfg.diversity = hud.diversity == kp::Diversity::One    ? "one"
+                    : hud.diversity == kp::Diversity::Best ? "best"
+                                                           : "combine";
+    cfg.comb = hud.comb;
+    cfg.smooth_lines = hud.smooth_lines;
+    cfg.undc = hud.undc;
+    cfg.strips = hud.strips;
+    cfg.rate_msps = hud.rate_msps;
+    cfg.gain_auto = (cur_gain >= kp::Radio::kGainAuto);
+    cfg.gain_db = cfg.gain_auto ? 15.0 : cur_gain;
+    cfg.hud_visible = hud.visible;
+    fpv::save_user_config(config_path, cfg);
+  };
 
   auto tune_channel = [&](fpv::ChannelRef ref, kp::Kind kind) {
     cur_ref = ref;
@@ -423,10 +485,96 @@ int main(int argc, char **argv) {
     if (radio.is_open()) {
       radio.watch(ref.mhz() * 1e6, kind);
     }
+    persist_config();
     char msg[96];
     std::snprintf(msg, sizeof(msg), "Tuned %s (%.0f MHz) [%s]",
                   ref.name().c_str(), ref.mhz(), kp::kind_name(kind));
     show_toast(msg);
+  };
+
+  auto toggle_scan = [&]() {
+    if (!radio.is_open()) return;
+    if (hud.status.mode == "scan") {
+      radio.stop_scan();
+      show_toast("Scan stopped");
+    } else {
+      radio.scan(opt.scan_systems);
+      show_toast("Scanning 5.8 GHz...");
+    }
+  };
+
+  auto toggle_dvr = [&]() {
+    if (dvr.is_recording()) {
+      const std::string saved = dvr.current_path();
+      dvr.stop();
+      const std::string fname = std::filesystem::path(saved).filename().string();
+      show_toast("DVR saved: " + fname, 3200);
+    } else {
+      int w = 0, h = 0;
+      {
+        std::lock_guard<std::mutex> lk(shared.m);
+        w = shared.width;
+        h = shared.height;
+      }
+      if (w <= 0 || h <= 0) {
+        show_toast("No video frame yet for DVR");
+      } else {
+        const std::string ch = !hud.status.watch_name.empty() ? hud.status.watch_name : hud.manual_ch_name;
+        const double mhz = hud.status.watch_hz > 0 ? hud.status.watch_hz / 1e6 : hud.manual_mhz;
+        const std::string stem = fpv::make_capture_stem(ch, mhz);
+        const std::string out_path = (std::filesystem::path(opt.output_dir) / (stem + ".mp4")).string();
+        const int fps = (hud.status.std_name == "PAL") ? 50 : 60;
+        const std::string aspect = !hud.status.aspect.empty() ? hud.status.aspect : "4:3";
+        std::string err;
+        if (dvr.start(out_path, w, h, fps, aspect, &err)) {
+          show_toast("DVR started -> " + stem + ".mp4", 2600);
+        } else {
+          show_toast("DVR failed: " + err, 3800);
+        }
+      }
+    }
+  };
+
+  auto take_screenshot = [&]() {
+    std::vector<uint8_t> snap;
+    int w = 0, h = 0;
+    {
+      std::lock_guard<std::mutex> lk(shared.m);
+      w = shared.width;
+      h = shared.height;
+      if (w > 0 && h > 0 && shared.pixels.size() == static_cast<size_t>(w) * h * 4) {
+        snap = shared.pixels;
+      }
+    }
+    if (snap.empty()) {
+      show_toast("No video frame yet for screenshot");
+    } else {
+      const std::string ch = !hud.status.watch_name.empty() ? hud.status.watch_name : hud.manual_ch_name;
+      const double mhz = hud.status.watch_hz > 0 ? hud.status.watch_hz / 1e6 : hud.manual_mhz;
+      const std::string stem = fpv::make_capture_stem(ch, mhz);
+      const std::string out_path = (std::filesystem::path(opt.output_dir) / (stem + ".png")).string();
+      std::string err;
+      if (fpv::save_png_rgba(out_path, snap.data(), w, h, &err)) {
+        show_toast("Screenshot saved: " + stem + ".png", 2800);
+      } else {
+        show_toast("Screenshot failed: " + err, 3500);
+      }
+    }
+  };
+
+  auto select_pilot = [&](size_t idx) {
+    if (!radio.is_open() || idx >= hud.pilots.size()) return;
+    const auto &p = hud.pilots[idx];
+    cur_ref = fpv::nearest_channel_ref(p.hz / 1e6);
+    hud.manual_kind = p.kind;
+    hud.manual_mhz = p.hz / 1e6;
+    hud.manual_ch_name = p.name.empty() ? cur_ref.name() : p.name;
+    radio.watch(p.hz, p.kind);
+    persist_config();
+    char pb[96];
+    std::snprintf(pb, sizeof(pb), "Pilot [%zu] %s %.0f MHz (%s)",
+                  idx + 1, hud.manual_ch_name.c_str(), p.hz / 1e6, kp::kind_name(p.kind));
+    show_toast(pb);
   };
 
   while (running) {
@@ -446,29 +594,61 @@ int main(int argc, char **argv) {
     while (SDL_PollEvent(&ev)) {
       if (ev.type == SDL_EVENT_QUIT) {
         running = false;
+      } else if (ev.type == SDL_EVENT_MOUSE_MOTION) {
+        hud.mouse_x = ev.motion.x;
+        hud.mouse_y = ev.motion.y;
+      } else if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+        const float mx = ev.button.x;
+        const float my = ev.button.y;
+        hud.mouse_x = mx;
+        hud.mouse_y = my;
+        for (auto it = hit_boxes.rbegin(); it != hit_boxes.rend(); ++it) {
+          const auto &hb = *it;
+          if (mx >= hb.rect.x && mx <= hb.rect.x + hb.rect.w && my >= hb.rect.y && my <= hb.rect.y + hb.rect.h) {
+            switch (hb.action) {
+              case fpv::HudAction::None: break;
+              case fpv::HudAction::ToggleScan: toggle_scan(); break;
+              case fpv::HudAction::TogglePicker: hud.picker_open = !hud.picker_open; break;
+              case fpv::HudAction::ClosePicker: hud.picker_open = false; break;
+              case fpv::HudAction::ToggleDvr: toggle_dvr(); break;
+              case fpv::HudAction::TakeScreenshot: take_screenshot(); break;
+              case fpv::HudAction::SelectPilot: select_pilot(static_cast<size_t>(hb.arg0)); break;
+              case fpv::HudAction::SelectChannel:
+                hud.picker_open = false;
+                tune_channel({hb.arg0, hb.arg1}, hud.manual_kind);
+                break;
+              case fpv::HudAction::SetKindAnalog:
+                hud.manual_kind = kp::Kind::Analog;
+                if (radio.is_open() && hud.status.mode == "watch") tune_channel(cur_ref, kp::Kind::Analog);
+                break;
+              case fpv::HudAction::SetKindHdz:
+                hud.manual_kind = kp::Kind::Hdz;
+                if (radio.is_open() && hud.status.mode == "watch") tune_channel(cur_ref, kp::Kind::Hdz);
+                break;
+            }
+            break;
+          }
+        }
       } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
         const SDL_Keycode key = ev.key.key;
-        if (key == SDLK_Q || key == SDLK_ESCAPE) {
+        if (key == SDLK_ESCAPE && hud.picker_open) {
+          hud.picker_open = false;
+        } else if (key == SDLK_Q || key == SDLK_ESCAPE) {
           running = false;
+        } else if (key == SDLK_SPACE || key == SDLK_T) {
+          hud.picker_open = !hud.picker_open;
         } else if (key == SDLK_F) {
           is_fullscreen = !is_fullscreen;
           SDL_SetWindowFullscreen(window, is_fullscreen);
         } else if (key == SDLK_H || key == SDLK_TAB) {
           hud.visible = !hud.visible;
+          persist_config();
         } else if (key == SDLK_O) {
           if (!opening_flag.load() && !radio.is_open()) {
             start_open();
           }
         } else if (key == SDLK_S) {
-          if (radio.is_open()) {
-            if (hud.status.mode == "scan") {
-              radio.stop_scan();
-              show_toast("Scan stopped");
-            } else {
-              radio.scan(opt.scan_systems);
-              show_toast("Scanning 5.8 GHz...");
-            }
-          }
+          toggle_scan();
         } else if (key == SDLK_UP) {
           fpv::ChannelRef next = cur_ref;
           next.ch = (next.ch + 1) % 8;
@@ -490,11 +670,11 @@ int main(int argc, char **argv) {
           else hud.diversity = kp::Diversity::Combine;
           if (radio.is_open()) {
             radio.set_diversity(hud.diversity);
-            // Re-tune current watch so diversity takes effect immediately
             if (hud.status.mode == "watch" && hud.status.watch_hz > 0) {
               radio.watch(hud.status.watch_hz, hud.status.watch_kind == "hdzero" ? kp::Kind::Hdz : kp::Kind::Analog);
             }
           }
+          persist_config();
           const char *dn = hud.diversity == kp::Diversity::Combine ? "Combine (A+B)"
                            : hud.diversity == kp::Diversity::Best  ? "Best (Auto A/B)"
                                                                    : "Single (Antenna A)";
@@ -507,10 +687,12 @@ int main(int argc, char **argv) {
               radio.watch(hud.status.watch_hz, kp::Kind::Analog);
             }
           }
+          persist_config();
           show_toast(hud.comb ? "Comb filter: ON" : "Comb filter: OFF");
         } else if (key == SDLK_I) {
           hud.smooth_lines = !hud.smooth_lines;
           fpv_set_smooth_lines(hud.smooth_lines);
+          persist_config();
           show_toast(hud.smooth_lines ? "Smooth lines (ELA deinterlace): ON" : "Smooth lines: OFF (line-doubled)");
         } else if (key == SDLK_E) {
           hud.rate_msps = (hud.rate_msps == 40) ? 20 : 40;
@@ -520,23 +702,28 @@ int main(int argc, char **argv) {
               radio.watch(hud.status.watch_hz, kp::Kind::Analog);
             }
           }
+          persist_config();
           show_toast(hud.rate_msps == 40 ? "Analog rate: 40 MS/s (BW40 wide)" : "Analog rate: 20 MS/s (BW20 narrow)");
         } else if (key == SDLK_U) {
           hud.undc = !hud.undc;
           if (radio.is_open()) radio.set_blind_spot_repair(hud.undc);
+          persist_config();
           show_toast(hud.undc ? "DC blind-spot repair: ON" : "DC blind-spot repair: OFF");
         } else if (key == SDLK_L) {
           hud.strips = !hud.strips;
           if (radio.is_open()) radio.set_strips(hud.strips);
+          persist_config();
           show_toast(hud.strips ? "Low-latency strips: ON" : "Low-latency strips: OFF");
         } else if (key == SDLK_G) {
           cur_gain = (cur_gain >= kp::Radio::kGainAuto) ? 15.0 : kp::Radio::kGainAuto;
           if (radio.is_open()) radio.set_gain(cur_gain);
+          persist_config();
           show_toast(cur_gain >= kp::Radio::kGainAuto ? "Gain: AUTO" : "Gain: Fixed 15 dB");
         } else if (key == SDLK_EQUALS || key == SDLK_PLUS || key == SDLK_KP_PLUS) {
           if (cur_gain >= kp::Radio::kGainAuto || cur_gain < 0) cur_gain = 15.0;
           cur_gain = std::min(49.0, cur_gain + 3.0);
           if (radio.is_open()) radio.set_gain(cur_gain);
+          persist_config();
           char gb[48];
           std::snprintf(gb, sizeof(gb), "Gain: %.0f dB", cur_gain);
           show_toast(gb);
@@ -544,64 +731,14 @@ int main(int argc, char **argv) {
           if (cur_gain >= kp::Radio::kGainAuto || cur_gain < 0) cur_gain = 15.0;
           cur_gain = std::max(0.0, cur_gain - 3.0);
           if (radio.is_open()) radio.set_gain(cur_gain);
+          persist_config();
           char gb[48];
           std::snprintf(gb, sizeof(gb), "Gain: %.0f dB", cur_gain);
           show_toast(gb);
         } else if (key == SDLK_V) {
-          if (dvr.is_recording()) {
-            const std::string saved = dvr.current_path();
-            dvr.stop();
-            const std::string fname = std::filesystem::path(saved).filename().string();
-            show_toast("DVR saved: " + fname, 3200);
-          } else {
-            int w = 0, h = 0;
-            {
-              std::lock_guard<std::mutex> lk(shared.m);
-              w = shared.width;
-              h = shared.height;
-            }
-            if (w <= 0 || h <= 0) {
-              show_toast("No video frame yet for DVR");
-            } else {
-              const std::string ch = !hud.status.watch_name.empty() ? hud.status.watch_name : hud.manual_ch_name;
-              const double mhz = hud.status.watch_hz > 0 ? hud.status.watch_hz / 1e6 : hud.manual_mhz;
-              const std::string stem = fpv::make_capture_stem(ch, mhz);
-              const std::string out_path = (std::filesystem::path(opt.output_dir) / (stem + ".mp4")).string();
-              const int fps = (hud.status.std_name == "PAL") ? 50 : 60;
-              const std::string aspect = !hud.status.aspect.empty() ? hud.status.aspect : "4:3";
-              std::string err;
-              if (dvr.start(out_path, w, h, fps, aspect, &err)) {
-                show_toast("DVR started -> " + stem + ".mp4", 2600);
-              } else {
-                show_toast("DVR failed: " + err, 3800);
-              }
-            }
-          }
+          toggle_dvr();
         } else if (key == SDLK_P) {
-          std::vector<uint8_t> snap;
-          int w = 0, h = 0;
-          {
-            std::lock_guard<std::mutex> lk(shared.m);
-            w = shared.width;
-            h = shared.height;
-            if (w > 0 && h > 0 && shared.pixels.size() == static_cast<size_t>(w) * h * 4) {
-              snap = shared.pixels;
-            }
-          }
-          if (snap.empty()) {
-            show_toast("No video frame yet for screenshot");
-          } else {
-            const std::string ch = !hud.status.watch_name.empty() ? hud.status.watch_name : hud.manual_ch_name;
-            const double mhz = hud.status.watch_hz > 0 ? hud.status.watch_hz / 1e6 : hud.manual_mhz;
-            const std::string stem = fpv::make_capture_stem(ch, mhz);
-            const std::string out_path = (std::filesystem::path(opt.output_dir) / (stem + ".png")).string();
-            std::string err;
-            if (fpv::save_png_rgba(out_path, snap.data(), w, h, &err)) {
-              show_toast("Screenshot saved: " + stem + ".png", 2800);
-            } else {
-              show_toast("Screenshot failed: " + err, 3500);
-            }
-          }
+          take_screenshot();
         } else if (key == SDLK_R) {
           if (radio.is_open() && hud.status.mode == "watch") {
             const std::time_t tt = std::time(nullptr);
@@ -611,19 +748,7 @@ int main(int argc, char **argv) {
             show_toast(std::string("Recording 5s IQ -> ") + pref + ".cs16");
           }
         } else if (key >= SDLK_1 && key <= SDLK_9) {
-          const size_t idx = static_cast<size_t>(key - SDLK_1);
-          if (radio.is_open() && idx < hud.pilots.size()) {
-            const auto &p = hud.pilots[idx];
-            cur_ref = fpv::nearest_channel_ref(p.hz / 1e6);
-            hud.manual_kind = p.kind;
-            hud.manual_mhz = p.hz / 1e6;
-            hud.manual_ch_name = p.name.empty() ? cur_ref.name() : p.name;
-            radio.watch(p.hz, p.kind);
-            char pb[96];
-            std::snprintf(pb, sizeof(pb), "Pilot [%zu] %s %.0f MHz (%s)",
-                          idx + 1, hud.manual_ch_name.c_str(), p.hz / 1e6, kp::kind_name(p.kind));
-            show_toast(pb);
-          }
+          select_pilot(static_cast<size_t>(key - SDLK_1));
         }
       }
     }
@@ -728,13 +853,14 @@ int main(int argc, char **argv) {
       SDL_RenderTexture(renderer, snow_tex, nullptr, nullptr);
     }
 
-    fpv::render_hud(renderer, win_w, win_h, dpi, hud, now_ms);
+    fpv::render_hud(renderer, win_w, win_h, dpi, hud, now_ms, &hit_boxes);
     SDL_RenderPresent(renderer);
 
     // Avoid busy-spinning when no frames are coming in
     if (!have_update) SDL_Delay(4);
   }
 
+  persist_config();
   dvr.stop();
   if (open_thread.joinable()) open_thread.join();
   radio.close();

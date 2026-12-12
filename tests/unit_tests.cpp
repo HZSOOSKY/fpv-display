@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "channels.h"
+#include "config.h"
 #include "recorder.h"
 #include "status_parse.h"
 
@@ -134,11 +135,51 @@ static void test_png_and_dvr() {
   fs::remove_all(tmp_dir, ec);
 }
 
+static void test_user_config() {
+  namespace fs = std::filesystem;
+  const fs::path cfg_path = fs::temp_directory_path() / "fpv_display_unit_tests_cfg" / "config.ini";
+  std::error_code ec;
+  fs::remove_all(cfg_path.parent_path(), ec);
+
+  fpv::UserConfig w;
+  w.has_last_channel = true;
+  w.last_mhz = 5780.0;
+  w.last_kind = "hdzero";
+  w.diversity = "best";
+  w.comb = false;
+  w.smooth_lines = true;
+  w.undc = false;
+  w.strips = true;
+  w.rate_msps = 20;
+  w.gain_auto = false;
+  w.gain_db = 12.0;
+  w.hud_visible = false;
+  assert(fpv::save_user_config(cfg_path.string(), w));
+
+  fpv::UserConfig r;
+  assert(fpv::load_user_config(cfg_path.string(), r));
+  assert(r.has_last_channel);
+  assert(std::fabs(r.last_mhz - 5780.0) < 1e-6);
+  assert(r.last_kind == "hdzero");
+  assert(r.diversity == "best");
+  assert(r.comb == false);
+  assert(r.smooth_lines == true);
+  assert(r.undc == false);
+  assert(r.strips == true);
+  assert(r.rate_msps == 20);
+  assert(r.gain_auto == false);
+  assert(std::fabs(r.gain_db - 12.0) < 1e-6);
+  assert(r.hud_visible == false);
+
+  fs::remove_all(cfg_path.parent_path(), ec);
+}
+
 int main() {
   test_channels();
   test_status_parse_analog();
   test_status_parse_hdz_and_scan();
   test_png_and_dvr();
+  test_user_config();
   std::printf("fpv_unit_tests: all checks passed\n");
   return 0;
 }
