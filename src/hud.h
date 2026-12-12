@@ -29,6 +29,8 @@ struct HudState {
   bool has_video_frame = false;
   int frame_w = 0;
   int frame_h = 0;
+  bool dvr_recording = false;
+  double dvr_elapsed_s = 0.0;
   RadioStatus status;
   std::vector<kp::Pilot> pilots;
 };

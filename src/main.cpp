@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,6 +25,7 @@
 #include "picture_hooks.h"
 #include "radio.h"
 #include "receiver.h"
+#include "recorder.h"
 #include "status_parse.h"
 #include "usbmode.h"
 
@@ -60,6 +62,7 @@ struct AppOptions {
   bool fullscreen = false;
   bool verbose = false;
   bool auto_usb3 = true;
+  std::string output_dir;
 };
 
 // Cold-plugged RTL8822BU adapters often enumerate at USB 2 (480 Mbps) on macOS.
@@ -134,6 +137,7 @@ void print_usage(const char *prog) {
                "  --fullscreen                Start in fullscreen mode\n"
                "  --no-hud                    Hide HUD overlay initially\n"
                "  --no-usb3-switch            Skip automatic USB 2 -> USB 3 mode switch\n"
+               "  --output-dir <DIR>          Directory for DVR MP4 & PNG screenshots\n"
                "  -v                          Verbose radio/DSP logging to stderr\n"
                "  -h, --help                  Show this help\n",
                prog);
@@ -209,6 +213,8 @@ bool parse_args(int argc, char **argv, AppOptions &opt) {
       opt.hud_visible = false;
     } else if (k == "--no-usb3-switch") {
       opt.auto_usb3 = false;
+    } else if (k == "--output-dir" && i + 1 < argc) {
+      opt.output_dir = argv[++i];
     } else if (k == "-v") {
       opt.verbose = true;
     } else {
@@ -281,7 +287,10 @@ int main(int argc, char **argv) {
   }
   if (opt.fullscreen) SDL_SetWindowFullscreen(window, true);
 
+  if (opt.output_dir.empty()) opt.output_dir = fpv::default_capture_dir();
+
   SharedFrame shared;
+  fpv::DvrRecorder dvr;
   kp::Radio radio([&](const kp::Frame &f) {
     if (!f.data || f.width <= 0 || f.height <= 0) return;
     const size_t row_bytes = static_cast<size_t>(f.width) * 4;
@@ -289,32 +298,43 @@ int main(int argc, char **argv) {
     const int y0 = std::clamp(f.y0, 0, f.height);
     const int y1 = std::clamp(f.y1, y0, f.height);
 
-    std::lock_guard<std::mutex> lk(shared.m);
-    const bool resized = (shared.width != f.width || shared.height != f.height || shared.pixels.size() != total);
-    if (resized) {
-      shared.pixels.resize(total);
-      shared.width = f.width;
-      shared.height = f.height;
-      std::memcpy(shared.pixels.data(), f.data, total);
-      shared.dirty_y0 = 0;
-      shared.dirty_y1 = f.height;
-      shared.full_refresh = true;
-    } else if (y1 > y0) {
-      std::memcpy(shared.pixels.data() + static_cast<size_t>(y0) * row_bytes,
-                  f.data + static_cast<size_t>(y0) * row_bytes,
-                  static_cast<size_t>(y1 - y0) * row_bytes);
-      if (!shared.dirty) {
-        shared.dirty_y0 = y0;
-        shared.dirty_y1 = y1;
-      } else {
-        shared.dirty_y0 = std::min(shared.dirty_y0, y0);
-        shared.dirty_y1 = std::max(shared.dirty_y1, y1);
+    bool push_dvr = false;
+    std::vector<uint8_t> dvr_copy;
+    {
+      std::lock_guard<std::mutex> lk(shared.m);
+      const bool resized = (shared.width != f.width || shared.height != f.height || shared.pixels.size() != total);
+      if (resized) {
+        shared.pixels.resize(total);
+        shared.width = f.width;
+        shared.height = f.height;
+        std::memcpy(shared.pixels.data(), f.data, total);
+        shared.dirty_y0 = 0;
+        shared.dirty_y1 = f.height;
+        shared.full_refresh = true;
+      } else if (y1 > y0) {
+        std::memcpy(shared.pixels.data() + static_cast<size_t>(y0) * row_bytes,
+                    f.data + static_cast<size_t>(y0) * row_bytes,
+                    static_cast<size_t>(y1 - y0) * row_bytes);
+        if (!shared.dirty) {
+          shared.dirty_y0 = y0;
+          shared.dirty_y1 = y1;
+        } else {
+          shared.dirty_y0 = std::min(shared.dirty_y0, y0);
+          shared.dirty_y1 = std::max(shared.dirty_y1, y1);
+        }
+      }
+      shared.dirty = true;
+      shared.is_hdz = (f.std == nullptr);
+      shared.seq++;
+      shared.last_rx = std::chrono::steady_clock::now();
+      if (f.finished() && dvr.is_recording()) {
+        push_dvr = true;
+        dvr_copy = shared.pixels;
       }
     }
-    shared.dirty = true;
-    shared.is_hdz = (f.std == nullptr);
-    shared.seq++;
-    shared.last_rx = std::chrono::steady_clock::now();
+    if (push_dvr) {
+      dvr.push_frame(dvr_copy.data(), f.width, f.height);
+    }
   });
 
   fpv::HudState hud;
@@ -344,7 +364,8 @@ int main(int argc, char **argv) {
 
   auto start_open = [&]() {
     if (opening_flag.load()) return;
-    if (open_thread.joinable()) open_thread.join();
+    dvr.stop();
+  if (open_thread.joinable()) open_thread.join();
     opening_flag = true;
     open_done = false;
     hud.opening = true;
@@ -526,6 +547,61 @@ int main(int argc, char **argv) {
           char gb[48];
           std::snprintf(gb, sizeof(gb), "Gain: %.0f dB", cur_gain);
           show_toast(gb);
+        } else if (key == SDLK_V) {
+          if (dvr.is_recording()) {
+            const std::string saved = dvr.current_path();
+            dvr.stop();
+            const std::string fname = std::filesystem::path(saved).filename().string();
+            show_toast("DVR saved: " + fname, 3200);
+          } else {
+            int w = 0, h = 0;
+            {
+              std::lock_guard<std::mutex> lk(shared.m);
+              w = shared.width;
+              h = shared.height;
+            }
+            if (w <= 0 || h <= 0) {
+              show_toast("No video frame yet for DVR");
+            } else {
+              const std::string ch = !hud.status.watch_name.empty() ? hud.status.watch_name : hud.manual_ch_name;
+              const double mhz = hud.status.watch_hz > 0 ? hud.status.watch_hz / 1e6 : hud.manual_mhz;
+              const std::string stem = fpv::make_capture_stem(ch, mhz);
+              const std::string out_path = (std::filesystem::path(opt.output_dir) / (stem + ".mp4")).string();
+              const int fps = (hud.status.std_name == "PAL") ? 50 : 60;
+              const std::string aspect = !hud.status.aspect.empty() ? hud.status.aspect : "4:3";
+              std::string err;
+              if (dvr.start(out_path, w, h, fps, aspect, &err)) {
+                show_toast("DVR started -> " + stem + ".mp4", 2600);
+              } else {
+                show_toast("DVR failed: " + err, 3800);
+              }
+            }
+          }
+        } else if (key == SDLK_P) {
+          std::vector<uint8_t> snap;
+          int w = 0, h = 0;
+          {
+            std::lock_guard<std::mutex> lk(shared.m);
+            w = shared.width;
+            h = shared.height;
+            if (w > 0 && h > 0 && shared.pixels.size() == static_cast<size_t>(w) * h * 4) {
+              snap = shared.pixels;
+            }
+          }
+          if (snap.empty()) {
+            show_toast("No video frame yet for screenshot");
+          } else {
+            const std::string ch = !hud.status.watch_name.empty() ? hud.status.watch_name : hud.manual_ch_name;
+            const double mhz = hud.status.watch_hz > 0 ? hud.status.watch_hz / 1e6 : hud.manual_mhz;
+            const std::string stem = fpv::make_capture_stem(ch, mhz);
+            const std::string out_path = (std::filesystem::path(opt.output_dir) / (stem + ".png")).string();
+            std::string err;
+            if (fpv::save_png_rgba(out_path, snap.data(), w, h, &err)) {
+              show_toast("Screenshot saved: " + stem + ".png", 2800);
+            } else {
+              show_toast("Screenshot failed: " + err, 3500);
+            }
+          }
         } else if (key == SDLK_R) {
           if (radio.is_open() && hud.status.mode == "watch") {
             const std::time_t tt = std::time(nullptr);
@@ -621,6 +697,8 @@ int main(int argc, char **argv) {
     hud.has_video_frame = frame_fresh && video_tex != nullptr;
     hud.frame_w = tex_w;
     hud.frame_h = tex_h;
+    hud.dvr_recording = dvr.is_recording();
+    hud.dvr_elapsed_s = dvr.elapsed_s();
 
     // Render
     int out_w = 1024, out_h = 768;
@@ -657,6 +735,7 @@ int main(int argc, char **argv) {
     if (!have_update) SDL_Delay(4);
   }
 
+  dvr.stop();
   if (open_thread.joinable()) open_thread.join();
   radio.close();
   if (video_tex) SDL_DestroyTexture(video_tex);

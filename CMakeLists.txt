@@ -23,6 +23,7 @@ if(NOT EXISTS "${DEVOURER_DIR}/CMakeLists.txt")
 endif()
 
 find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL3 REQUIRED IMPORTED_TARGET sdl3)
 
@@ -161,9 +162,10 @@ add_executable(fpv-display
   src/main.cpp
   src/hud.cpp
   src/status_parse.cpp
+  src/recorder.cpp
 )
 target_include_directories(fpv-display PRIVATE src)
-target_link_libraries(fpv-display PRIVATE kepyur_radio PkgConfig::SDL3 Threads::Threads)
+target_link_libraries(fpv-display PRIVATE kepyur_radio PkgConfig::SDL3 ZLIB::ZLIB Threads::Threads)
 target_compile_options(fpv-display PRIVATE -O2 -Wall -Wextra)
 
 # ---- 7. Optional CLI diagnostic tools ----
@@ -186,7 +188,9 @@ enable_testing()
 add_executable(fpv_unit_tests
   tests/unit_tests.cpp
   src/status_parse.cpp
+  src/recorder.cpp
 )
 target_include_directories(fpv_unit_tests PRIVATE src)
+target_link_libraries(fpv_unit_tests PRIVATE ZLIB::ZLIB Threads::Threads)
 target_compile_options(fpv_unit_tests PRIVATE -O2 -Wall -Wextra -UNDEBUG)
 add_test(NAME fpv_unit_tests COMMAND fpv_unit_tests)

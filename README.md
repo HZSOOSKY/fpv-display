@@ -75,6 +75,8 @@ cmake --build build -j
 | `U` | DC フィルタ補正（Blind-spot repair）ON/OFF |
 | `G` / `+` / `-` | ゲイン切替（AUTO ⇔ 固定 dB 調整） |
 | `L` | 低遅延ストリップ描画 ON/OFF |
+| `V` | DVR 動画録画 (MP4) 開始 / 停止（`~/Movies/FPV-Display/` へ保存、要 `ffmpeg`） |
+| `P` | スクリーンショット (PNG) 保存（`~/Movies/FPV-Display/` へ保存） |
 | `R` | 5秒間の生 I/Q 録画（`.cs16` + `.json`） |
 | `F` | フルスクリーン切替 |
 | `H` / `Tab` | HUD オーバーレイ表示 ON/OFF |

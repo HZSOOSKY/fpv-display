@@ -100,6 +100,19 @@ void render_hud(SDL_Renderer *r, int win_w, int win_h, float dpi, const HudState
     draw_text(r, dpi, tx + 14.0f, ty + 9.0f, 1.4f, 145, 225, 255, hud.toast);
   }
 
+  // Recording indicator (shown even if HUD is hidden so the user knows DVR is active)
+  if (hud.dvr_recording) {
+    const int sec = static_cast<int>(hud.dvr_elapsed_s);
+    char rec_buf[48];
+    std::snprintf(rec_buf, sizeof(rec_buf), "REC %02d:%02d", sec / 60, sec % 60);
+    const float rx = 14.0f;
+    const float ry = hud.visible ? 62.0f : 14.0f;
+    fill_rect(r, dpi, rx, ry, 128.0f, 28.0f, 45, 10, 12, 215);
+    const bool blink = ((now_ms / 500) % 2) == 0;
+    fill_rect(r, dpi, rx + 10.0f, ry + 8.0f, 12.0f, 12.0f, blink ? 255 : 150, 45, 45, 255);
+    draw_text(r, dpi, rx + 28.0f, ry + 8.0f, 1.4f, 255, 225, 225, rec_buf);
+  }
+
   if (!hud.visible) return;
 
   // ---- Top status bar ----
@@ -193,7 +206,7 @@ void render_hud(SDL_Renderer *r, int win_w, int win_h, float dpi, const HudState
   }
 
   const char *help =
-      "[S]Scan [Up/Dn]Ch [B]Band [M]Ana/HDZ [D]Div [C]Comb [I]ELA [E]20/40M [U]DC [G/+/-]Gain [F]Full [H]HUD [Q]Quit";
+      "[S]Scan [Up/Dn]Ch [B]Band [M]Ana/HDZ [D]Div [C]Comb [I]ELA [V]DVR [P]Shot [G/+/-]Gain [F]Full [H]HUD [Q]Quit";
   draw_text(r, dpi, 12.0f, static_cast<float>(win_h) - 20.0f, 1.15f, 175, 185, 200, help);
 }
 

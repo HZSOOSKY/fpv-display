@@ -3,9 +3,13 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <vector>
 
 #include "channels.h"
+#include "recorder.h"
 #include "status_parse.h"
 
 static void test_channels() {
@@ -82,10 +86,59 @@ static void test_status_parse_hdz_and_scan() {
   assert(st.ant_active == 1);
 }
 
+static void test_png_and_dvr() {
+  namespace fs = std::filesystem;
+  const fs::path tmp_dir = fs::temp_directory_path() / "fpv_display_unit_tests";
+  std::error_code ec;
+  fs::create_directories(tmp_dir, ec);
+
+  // 1. PNG screenshot roundtrip header check
+  const int w = 64, h = 48;
+  std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4, 0xff);
+  for (int y = 0; y < h; y++) {
+    for (int x = 0; x < w; x++) {
+      const size_t i = (static_cast<size_t>(y) * w + x) * 4;
+      rgba[i + 0] = static_cast<uint8_t>(x * 4);
+      rgba[i + 1] = static_cast<uint8_t>(y * 5);
+      rgba[i + 2] = 128;
+      rgba[i + 3] = 255;
+    }
+  }
+  const fs::path png_path = tmp_dir / "test_shot.png";
+  std::string err;
+  assert(fpv::save_png_rgba(png_path.string(), rgba.data(), w, h, &err));
+  assert(fs::exists(png_path));
+  assert(fs::file_size(png_path) > 64);
+  {
+    std::ifstream in(png_path, std::ios::binary);
+    uint8_t sig[8] = {};
+    in.read(reinterpret_cast<char *>(sig), 8);
+    assert(sig[0] == 137 && sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G');
+  }
+
+  // 2. DVR MP4 recording (if ffmpeg is installed on this machine)
+  if (!fpv::find_ffmpeg().empty()) {
+    const fs::path mp4_path = tmp_dir / "test_dvr.mp4";
+    fpv::DvrRecorder rec;
+    assert(rec.start(mp4_path.string(), w, h, 30, "4:3", &err));
+    for (int f = 0; f < 10; f++) {
+      rgba[0] = static_cast<uint8_t>(f * 20);
+      rec.push_frame(rgba.data(), w, h);
+    }
+    rec.stop();
+    assert(rec.last_error().empty());
+    assert(fs::exists(mp4_path));
+    assert(fs::file_size(mp4_path) > 256);
+  }
+
+  fs::remove_all(tmp_dir, ec);
+}
+
 int main() {
   test_channels();
   test_status_parse_analog();
   test_status_parse_hdz_and_scan();
+  test_png_and_dvr();
   std::printf("fpv_unit_tests: all checks passed\n");
   return 0;
 }
