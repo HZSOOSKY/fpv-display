@@ -91,6 +91,9 @@ open "build/FPV Display.app"
 
 # Start fullscreen
 ./build/fpv-display --watch R4 --fullscreen
+
+# USB 3 stability tuning (normally automatic; see docs/usb3-stability.md)
+./build/fpv-display --watch F3 --unwedge-us 100 --usb-depth 768 --usb-timeout 200
 ```
 
 #### Keyboard & Mouse Controls
@@ -122,11 +125,11 @@ The top toolbar (`SCAN` / `CH` / `REC` / `SHOT`), bottom detected-pilot chips, a
 
 ### Cross-Platform Support & CI
 
-While focused on macOS, `fpv-display` also supports Linux (with udev rules and `rtw88_8822bu` blacklist) and Windows (Zadig WinUSB + MSYS2 MinGW64). See [docs/setup-platforms.md](docs/setup-platforms.md) for platform-specific instructions.
+While focused on macOS, `fpv-display` also supports Linux (with udev rules and `rtw88_8822bu` blacklist) and Windows (Zadig WinUSB + MSYS2 MinGW64). See [docs/setup-platforms.md](docs/setup-platforms.md) for platform-specific instructions, and [docs/usb3-stability.md](docs/usb3-stability.md) for USB 3 buffer sizing, C2H RX-DMA unwedge recovery, and hub/connector troubleshooting.
 
 ### License
 
-**GPL-2.0-only** ([LICENSE](LICENSE)), matching `gilankpam/kepyur`, `snokvist/wifi-sdr`, and `OpenIPC/devourer`.
+**GPL-2.0-only** ([LICENSE](LICENSE)), matching `gilankpam/kepyur`, `snokvist/wifi-sdr`, `OpenIPC/devourer`, and `Auburn/fpvDROID` (on-chip C2H unwedge recovery).
 
 ---
 
@@ -237,10 +240,11 @@ open "build/FPV Display.app"
 | `O` | アダプタ再オープン（接続エラー時） |
 | `Q` / `Esc` | ピッカーを閉じる / 終了 |
 
-### マルチプラットフォーム対応 & CI
+### マルチプラットフォーム対応 & CI / USB 3 安定化メモ
 
-macOS を主眼としつつ、Linux（udev ルール + `rtw88_8822bu` ブラックリスト）および Windows（Zadig WinUSB + MSYS2 MinGW64）でのビルドにも対応しています。詳細は [docs/setup-platforms.md](docs/setup-platforms.md) を参照してください。
+- macOS を主眼としつつ、Linux（udev ルール + `rtw88_8822bu` ブラックリスト）および Windows（Zadig WinUSB + MSYS2 MinGW64）でのビルドにも対応しています。詳細は [docs/setup-platforms.md](docs/setup-platforms.md) を参照してください。
+- USB 3 バッファ深度（`--usb-depth`）・タイムアウト（`--usb-timeout`）・チップ内 C2H RX-DMA 復帰（`--unwedge-us`）・ハブやコネクタ接触起因のドロップ対処については [docs/usb3-stability.md](docs/usb3-stability.md) にまとめています。
 
 ### ライセンス
 
-**GPL-2.0-only**（[LICENSE](LICENSE)）— `gilankpam/kepyur`、`snokvist/wifi-sdr`、`OpenIPC/devourer` に準拠します。
+**GPL-2.0-only**（[LICENSE](LICENSE)）— `gilankpam/kepyur`、`snokvist/wifi-sdr`、`OpenIPC/devourer`、および `Auburn/fpvDROID`（チップ内 C2H 復帰処理）に準拠します。

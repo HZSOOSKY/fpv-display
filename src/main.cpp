@@ -67,6 +67,10 @@ struct AppOptions {
   int device_index = -1;
   int usb_bus = -1;
   std::string usb_port;
+  int usb_depth = 768;
+  unsigned usb_timeout_ms = 200;
+  int usb_unwedge_us = -1;  // -1=auto (100 us after first wedge), 0=off, >0=explicit us
+  bool allow_fallback = false;
   std::string output_dir;
 };
 
@@ -89,6 +93,10 @@ void print_usage(const char *prog) {
                "  --device <index>            Open the N-th adapter from --list-devices\n"
                "  --bus <N> --port <P>        Open a specific USB bus and port path (e.g. --bus 2 --port 2.2)\n"
                "  --no-usb3-switch            Skip automatic USB 2 -> USB 3 mode switch\n"
+               "  --usb-depth <N>             USB bulk-IN transfer queue depth 32..1024 (default: 768)\n"
+               "  --usb-timeout <ms>          USB packet stall timeout 20..1000 ms (default: 200)\n"
+               "  --unwedge-us <auto|0|us>    On-chip C2H RX-DMA unwedge pulse wait (default: auto)\n"
+               "  --allow-fallback            Allow auto fallback from 40 MS/s to 20 MS/s on stalls\n"
                "  --output-dir <DIR>          Directory for DVR MP4 & PNG screenshots\n"
                "  --reset-config              Ignore saved user preferences on startup\n"
                "  -v                          Verbose radio/DSP logging to stderr\n"
@@ -174,6 +182,23 @@ bool parse_args(int argc, char **argv, AppOptions &opt) {
       opt.usb_port = argv[++i];
     } else if (k == "--no-usb3-switch") {
       opt.auto_usb3 = false;
+    } else if (k == "--usb-depth" && i + 1 < argc) {
+      opt.usb_depth = std::atoi(argv[++i]);
+    } else if (k == "--usb-timeout" && i + 1 < argc) {
+      opt.usb_timeout_ms = static_cast<unsigned>(std::max(20, std::atoi(argv[++i])));
+    } else if (k == "--unwedge-us" && i + 1 < argc) {
+      const std::string v = argv[++i];
+      if (v == "auto") {
+        opt.usb_unwedge_us = -1;
+      } else {
+        opt.usb_unwedge_us = std::atoi(v.c_str());
+        if (opt.usb_unwedge_us < 0) {
+          std::fprintf(stderr, "error: --unwedge-us must be auto, 0, or 50..5000\n");
+          return false;
+        }
+      }
+    } else if (k == "--allow-fallback") {
+      opt.allow_fallback = true;
     } else if (k == "--output-dir" && i + 1 < argc) {
       opt.output_dir = argv[++i];
     } else if (k == "--reset-config") {
@@ -365,6 +390,10 @@ int main(int argc, char **argv) {
   hud.manual_mhz = opt.watch_mhz;
   hud.manual_ch_name = opt.ch_ref.name();
   fpv_set_smooth_lines(opt.smooth_lines);
+  fpv_set_usb_depth(opt.usb_depth);
+  fpv_set_usb_pkt_timeout_ms(opt.usb_timeout_ms);
+  fpv_set_usb_unwedge_us(opt.usb_unwedge_us);
+  fpv_set_allow_rate_fallback(opt.allow_fallback);
 
   auto show_toast = [&](const std::string &msg, uint64_t ms = 2200) {
     hud.toast = msg;

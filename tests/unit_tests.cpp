@@ -3,13 +3,17 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "bank_assembler.h"
 #include "channels.h"
 #include "config.h"
+#include "picture_hooks.h"
 #include "recorder.h"
 #include "status_parse.h"
 #include "usb_devices.h"
@@ -196,6 +200,214 @@ static void test_usb_adapter_formatting() {
   assert(line.find("USB 3 SuperSpeed") != std::string::npos);
 }
 
+static std::vector<uint8_t> make_data_pkt(uint8_t seed_byte) {
+  std::vector<uint8_t> pkt(24 + wsdr::Stream8822b::kChunk);
+  wsdr::BankAssembler::make_desc(pkt.data(), wsdr::Stream8822b::kChunk);
+  for (size_t i = 0; i < wsdr::Stream8822b::kChunk; i++) {
+    pkt[24 + i] = static_cast<uint8_t>(seed_byte + (i & 0x7f));
+  }
+  return pkt;
+}
+
+static std::vector<uint8_t> make_trailer_pkt(uint32_t seq, uint32_t target5, uint32_t start5,
+                                             const uint32_t taken5[4], uint32_t end5, uint32_t pulses = 0,
+                                             uint32_t skipped = 0, uint8_t prefix_fill = 0x42) {
+  std::vector<uint8_t> pkt(24 + wsdr::Stream8822b::kTrailerPayload, 0);
+  wsdr::BankAssembler::make_desc(pkt.data(), wsdr::Stream8822b::kTrailerPayload);
+  std::memset(pkt.data() + 24, prefix_fill, wsdr::Stream8822b::kPrefix);
+  wsdr::TrailerStamps ts{};
+  ts.seq = seq;
+  ts.target5 = target5;
+  ts.start5 = start5;
+  ts.end5 = end5;
+  ts.reserved[0] = pulses;
+  for (int k = 0; k < 4; k++) ts.reserved[1 + k] = taken5[k];
+  ts.skipped = skipped;
+  std::memcpy(pkt.data() + 24 + wsdr::Stream8822b::kPrefix, &ts, sizeof ts);
+  return pkt;
+}
+
+static void test_bank_assembler_unwedge_and_recovery() {
+  // 1. Auto-arming unwedge hook behavior.
+  fpv_set_usb_unwedge_us(-1);
+  assert(fpv_effective_unwedge_us(false) == 0);
+  fpv_set_usb_unwedge_us(100);
+  assert(fpv_effective_unwedge_us(true) == 100);
+  assert(fpv_effective_unwedge_us(false) == 0);
+  fpv_set_usb_unwedge_us(0);
+  assert(fpv_effective_unwedge_us(true) == 0);
+  fpv_set_usb_unwedge_us(-1);
+
+  // 2. Normal 40 MS/s bank + freed wedged packet at K=8192 and K=6144 with per-part deadline check.
+  wsdr::StreamCfg cfg;
+  cfg.la.rate_sel = 1;  // 40 MS/s: period5 = 1024 (204.8 us)
+  cfg.guard_us = 4;     // guard5 = 20
+  cfg.drop_late = true;
+  uint32_t drop_cb_count = 0;
+  cfg.on_drop = [&](uint32_t, const std::string &) { drop_cb_count++; };
+
+  wsdr::StreamStats st;
+  wsdr::BankAssembler as(cfg, st);
+  const uint32_t period5 = 1024;
+
+  // Helper to feed a clean bank at seq.
+  auto feed_clean_bank = [&](uint32_t seq, uint32_t pulses = 0, uint32_t skipped = 0) {
+    const uint32_t due = 100000 + seq * period5;
+    for (int k = 0; k < 4; k++) {
+      auto p = make_data_pkt(static_cast<uint8_t>(seq * 7 + k));
+      assert(!as.feed(p.data(), static_cast<int>(p.size())));
+    }
+    const uint32_t taken[4] = {due + 215, due + 430, due + 645, due + 860};
+    auto trl = make_trailer_pkt(seq, due, due + 5, taken, due + 870, pulses, skipped);
+    assert(as.feed(trl.data(), static_cast<int>(trl.size())));
+    assert(as.info().seq == seq);
+  };
+
+  // Warm up past grace window (banks 0..4).
+  for (uint32_t s = 0; s < 5; s++) feed_clean_bank(s);
+  assert(st.banks == 5);
+  assert(st.drops == 0);
+
+  // Bank 5: simulate an on-chip C2H unwedge pulse on part 0 (K = 8192):
+  // transfer 1 = 16384 bytes (first 8192 bytes of packet 0, then packet 0 starts again at offset 8192)
+  // transfer 2 = 8184 bytes (remainder of packet 0)
+  // Bank finishes at 280 us after due (1400 fifths), which is > 200.8 us whole-bank budget
+  // but EVERY part started ahead of adc_back5 - 20 us, so it MUST pass whole with 0 drops!
+  {
+    const uint32_t seq = 5;
+    const uint32_t due = 100000 + seq * period5;
+    auto p0 = make_data_pkt(0x50);
+    std::vector<uint8_t> t1(16384);
+    std::memcpy(t1.data(), p0.data(), 8192);
+    std::memcpy(t1.data() + 8192, p0.data(), 8192);
+    std::vector<uint8_t> t2(8192 - 8);
+    std::memcpy(t2.data(), p0.data() + 8192, 8192 - 8);
+
+    assert(!as.feed(t1.data(), static_cast<int>(t1.size())));
+    assert(as.holding());
+    assert(!as.feed(t2.data(), static_cast<int>(t2.size())));
+    assert(!as.holding());
+    assert(as.mended() == 1);
+
+    for (int k = 1; k < 4; k++) {
+      auto pk = make_data_pkt(static_cast<uint8_t>(0x50 + k));
+      assert(!as.feed(pk.data(), static_cast<int>(pk.size())));
+    }
+    // Part 0 took ~155 us (775 fifths) due to 100 us unwedge pulse + 10 us pulse + 45 us resend.
+    // Parts 1, 2, 3 start at 155, 198, 241 us; end at 284 us (1420 fifths).
+    const uint32_t taken[4] = {due + 775, due + 990, due + 1205, due + 1420};
+    auto trl = make_trailer_pkt(seq, due, due + 5, taken, due + 1425, /*pulses=*/1, /*skipped=*/0);
+    assert(as.feed(trl.data(), static_cast<int>(trl.size())));
+    assert(as.info().seq == 5);
+    assert(as.rx_pulses() == 1);
+    assert(st.drops == 0);
+    // Verify reassembled payload matches p0 byte-for-byte.
+    assert(std::memcmp(as.bank() + wsdr::BankAssembler::chunk_off(0), p0.data() + 24,
+                       wsdr::Stream8822b::kChunk) == 0);
+  }
+
+  // Bank 6 skipped by on-chip skip5, bank 7 arrives whole with skipped=1 -> 1 drop, bank 7 delivered whole!
+  feed_clean_bank(7, /*pulses=*/1, /*skipped=*/1);
+  assert(st.skipped == 1);
+  assert(st.drops == 1);
+  assert(drop_cb_count == 1);
+
+  // Bank 8: duplicate data packet after part 1 -> skipped as stray, bank still whole!
+  {
+    const uint32_t seq = 8;
+    const uint32_t due = 100000 + seq * period5;
+    auto p0 = make_data_pkt(0x80);
+    auto p1 = make_data_pkt(0x81);
+    auto p2 = make_data_pkt(0x82);
+    auto p3 = make_data_pkt(0x83);
+    assert(!as.feed(p0.data(), static_cast<int>(p0.size())));
+    assert(!as.feed(p1.data(), static_cast<int>(p1.size())));
+    assert(!as.feed(p1.data(), static_cast<int>(p1.size())));  // duplicate of part 1!
+    assert(as.duplicates() == 1);
+    assert(!as.feed(p2.data(), static_cast<int>(p2.size())));
+    assert(!as.feed(p3.data(), static_cast<int>(p3.size())));
+    const uint32_t taken[4] = {due + 215, due + 430, due + 645, due + 860};
+    auto trl = make_trailer_pkt(seq, due, due + 5, taken, due + 870, 1, 1);
+    assert(as.feed(trl.data(), static_cast<int>(trl.size())));
+    assert(as.info().seq == 8);
+  }
+
+  // Bank 9: cut-short packet (K = 15360 with non-matching start) -> bank 9 dropped cleanly, bank 10 whole!
+  {
+    const uint32_t seq = 9;
+    const uint32_t due = 100000 + seq * period5;
+    auto p0 = make_data_pkt(0x90);
+    auto p1 = make_data_pkt(0x91);
+    std::vector<uint8_t> t1(16384);
+    std::memcpy(t1.data(), p0.data(), 15360);
+    std::memcpy(t1.data() + 15360, p1.data(), 1024);
+    std::vector<uint8_t> t2(15360 - 8);
+    std::memcpy(t2.data(), p1.data() + 1024, 15360 - 8);
+    assert(!as.feed(t1.data(), static_cast<int>(t1.size())));
+    assert(!as.feed(t2.data(), static_cast<int>(t2.size())));
+    assert(as.cut() == 1);
+    auto p2 = make_data_pkt(0x92);
+    auto p3 = make_data_pkt(0x93);
+    assert(!as.feed(p2.data(), static_cast<int>(p2.size())));
+    assert(!as.feed(p3.data(), static_cast<int>(p3.size())));
+    const uint32_t taken[4] = {due + 215, due + 430, due + 645, due + 860};
+    auto trl = make_trailer_pkt(seq, due, due + 5, taken, due + 870, 1, 1);
+    assert(!as.feed(trl.data(), static_cast<int>(trl.size())));  // bank 9 dropped, no exception!
+  }
+  feed_clean_bank(10, 1, 1);
+  assert(as.info().seq == 10);
+
+  // Bank 11: bogus trailer stamp (way off due time) -> dropped cleanly, bank 12 whole!
+  {
+    const uint32_t seq = 11;
+    const uint32_t due = 100000 + seq * period5;
+    for (int k = 0; k < 4; k++) {
+      auto pk = make_data_pkt(static_cast<uint8_t>(0xb0 + k));
+      assert(!as.feed(pk.data(), static_cast<int>(pk.size())));
+    }
+    const uint32_t taken[4] = {due + 215, due + 0x70000000u, due + 645, due + 860};
+    auto trl = make_trailer_pkt(seq, due, due + 5, taken, due + 870, 1, 1);
+    assert(!as.feed(trl.data(), static_cast<int>(trl.size())));
+    assert(as.bogus_stamps() == 1);
+  }
+  feed_clean_bank(12, 1, 1);
+  assert(as.info().seq == 12);
+
+  // Bank 13: trailer appended after 2048 bytes (tail) -> bank 13 dropped, seq stays in step for bank 14!
+  {
+    const uint32_t seq = 13;
+    const uint32_t due = 100000 + seq * period5;
+    for (int k = 0; k < 3; k++) {
+      auto pk = make_data_pkt(static_cast<uint8_t>(0xd0 + k));
+      assert(!as.feed(pk.data(), static_cast<int>(pk.size())));
+    }
+    const uint32_t taken[4] = {due + 215, due + 430, due + 645, due + 860};
+    auto trl = make_trailer_pkt(seq, due, due + 5, taken, due + 870, 1, 1);
+    std::vector<uint8_t> combined(2048 + trl.size(), 0x11);
+    std::memcpy(combined.data() + 2048, trl.data(), trl.size());
+    assert(!as.feed(combined.data(), static_cast<int>(combined.size())));
+  }
+  feed_clean_bank(14, 1, 1);
+  assert(as.info().seq == 14);
+
+  // Bank 15: truly late part 1 (started past adc_back5 - 20 us) -> dropped cleanly, bank 16 whole!
+  {
+    const uint32_t seq = 15;
+    const uint32_t due = 100000 + seq * period5;
+    for (int k = 0; k < 4; k++) {
+      auto pk = make_data_pkt(static_cast<uint8_t>(0xf0 + k));
+      assert(!as.feed(pk.data(), static_cast<int>(pk.size())));
+    }
+    // adc_back5(chunk_off(1) - 24) - 100 = 1024 - 20 + 257 - 100 = 1161 fifths (~232 us).
+    // Starting part 1 at 1300 fifths (260 us) is genuinely overrun and must be dropped.
+    const uint32_t taken[4] = {due + 1300, due + 1500, due + 1700, due + 1900};
+    auto trl = make_trailer_pkt(seq, due, due + 5, taken, due + 1905, 1, 1);
+    assert(!as.feed(trl.data(), static_cast<int>(trl.size())));
+  }
+  feed_clean_bank(16, 1, 1);
+  assert(as.info().seq == 16);
+}
+
 int main() {
   test_channels();
   test_status_parse_analog();
@@ -203,6 +415,7 @@ int main() {
   test_png_and_dvr();
   test_user_config();
   test_usb_adapter_formatting();
+  test_bank_assembler_unwedge_and_recovery();
   std::printf("fpv_unit_tests: all checks passed\n");
   return 0;
 }

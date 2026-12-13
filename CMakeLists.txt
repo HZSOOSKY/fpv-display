@@ -74,8 +74,8 @@ if(MIPS_AS AND MIPS_LD AND MIPS_OBJCOPY AND XXD)
   set(WSDR_FW_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/wsdr_fw")
   file(MAKE_DIRECTORY "${WSDR_FW_INCLUDE}")
   set(WSDR_FW_HEADERS)
-  function(fpv_add_fw name text_addr)
-    set(src "${WSDR_DIR}/src/fw/${name}.S")
+  function(fpv_add_fw name text_addr src_dir)
+    set(src "${src_dir}/${name}.S")
     add_custom_command(
       OUTPUT "${WSDR_FW_INCLUDE}/${name}.h"
       COMMAND ${MIPS_AS} -EL -march=mips32r2 -mips16 -mmips16e2 "${src}" -o "${WSDR_FW_INCLUDE}/${name}.o"
@@ -87,8 +87,8 @@ if(MIPS_AS AND MIPS_LD AND MIPS_OBJCOPY AND XXD)
     list(APPEND WSDR_FW_HEADERS "${WSDR_FW_INCLUDE}/${name}.h")
     set(WSDR_FW_HEADERS "${WSDR_FW_HEADERS}" PARENT_SCOPE)
   endfunction()
-  fpv_add_fw(stream8822b 0x80000230)
-  fpv_add_fw(stream8822c 0x8003003c)
+  fpv_add_fw(stream8822b 0x80000230 "${CMAKE_CURRENT_SOURCE_DIR}/src/fw")
+  fpv_add_fw(stream8822c 0x8003003c "${WSDR_DIR}/src/fw")
   add_custom_target(wsdr_fw DEPENDS ${WSDR_FW_HEADERS})
   message(STATUS "fpv-display: assembling MIPS16e2 firmware locally with ${MIPS_AS}")
 elseif(EXISTS "${PREBUILT_FW_DIR}/stream8822b.h" AND EXISTS "${PREBUILT_FW_DIR}/stream8822c.h")
@@ -102,27 +102,45 @@ else()
     "  ./scripts/gen-mips-fw.sh")
 endif()
 
-# ---- 3. wsdrcore (RX subset of wifi-sdr) ----
+# ---- 3. Runtime hooks + wsdrcore (RX subset of wifi-sdr) ----
+add_library(fpv_hooks STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.cpp")
+target_include_directories(fpv_hooks PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform")
+target_compile_options(fpv_hooks PRIVATE -O2 -Wall -Wextra)
+
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/patched")
+
+file(READ "${WSDR_DIR}/src/receiver.cpp" _RECEIVER_SRC)
+string(REPLACE
+  "c.drop_late = true;"
+  "c.drop_late = true; c.pkt_timeout_ms = fpv_usb_pkt_timeout_ms();"
+  _RECEIVER_PATCHED "${_RECEIVER_SRC}")
+set(PATCHED_RECEIVER "${CMAKE_CURRENT_BINARY_DIR}/patched/receiver.cpp")
+file(CONFIGURE OUTPUT "${PATCHED_RECEIVER}" CONTENT "${_RECEIVER_PATCHED}" @ONLY)
+
 add_library(wsdrcore STATIC
   "${WSDR_DIR}/src/rtlreg.cpp"
   "${WSDR_DIR}/src/session.cpp"
   "${WSDR_DIR}/src/la88xx.cpp"
   "${WSDR_DIR}/src/cpu88xx.cpp"
   "${WSDR_DIR}/src/c2h88xx.cpp"
-  "${WSDR_DIR}/src/stream88xx.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/wsdr_unwedge/bank_assembler.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/wsdr_unwedge/stream88xx.cpp"
   "${WSDR_DIR}/src/cpu8822c.cpp"
   "${WSDR_DIR}/src/stream_cu.cpp"
-  "${WSDR_DIR}/src/receiver.cpp"
+  "${PATCHED_RECEIVER}"
   "${WSDR_DIR}/src/usbmode.cpp"
 )
 target_include_directories(wsdrcore PUBLIC
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/wsdr_unwedge"
   "${WSDR_DIR}/src"
   "${DEVOURER_DIR}/examples/common"
   "${WSDR_FW_INCLUDE}"
 )
-target_link_libraries(wsdrcore PUBLIC devourer)
+target_link_libraries(wsdrcore PUBLIC devourer fpv_hooks)
 add_dependencies(wsdrcore wsdr_fw)
 target_compile_options(wsdrcore PRIVATE -O2 -Wall -Wextra)
+set_source_files_properties("${PATCHED_RECEIVER}" PROPERTIES
+  COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
 
 # ---- 4. kepyur DSP (analog NTSC/PAL + HDZero) ----
 include("${KEPYUR_DIR}/native/dsp/sources.cmake")
@@ -152,12 +170,16 @@ else()
   set(CORES_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/cores_platform.cpp")
 endif()
 
-# Inject smooth_lines & USB target hooks into build-dir copies so third_party/kepyur stays untouched.
+# Inject smooth_lines, USB target, depth, and fallback hooks into build-dir copies so third_party/kepyur stays untouched.
 file(READ "${KEPYUR_DIR}/native/radio/watch_analog.cpp" _WATCH_ANALOG_SRC)
 string(REPLACE
   ".comb = _watch_comb.load(), .strips = _strips.load()"
   ".comb = _watch_comb.load(), .smooth_lines = fpv_smooth_lines_enabled(), .strips = _strips.load()"
   _WATCH_ANALOG_PATCHED "${_WATCH_ANALOG_SRC}")
+string(REPLACE
+  "if (_fe_fs != 40e6 || !_faults.unstable(t)) return false;"
+  "if (!fpv_allow_rate_fallback() || _fe_fs != 40e6 || !_faults.unstable(t)) return false;"
+  _WATCH_ANALOG_PATCHED "${_WATCH_ANALOG_PATCHED}")
 set(PATCHED_WATCH_ANALOG "${CMAKE_CURRENT_BINARY_DIR}/patched/watch_analog.cpp")
 
 file(READ "${KEPYUR_DIR}/native/radio/radio.cpp" _RADIO_SRC)
@@ -165,9 +187,12 @@ string(REPLACE
   "rx->open(wsdr::kPid8812bu, s, -1, {}, fd);"
   "rx->open(fpv_target_usb_pid(), s, fpv_target_usb_bus(), fpv_target_usb_port(), fd);"
   _RADIO_PATCHED "${_RADIO_SRC}")
+string(REPLACE
+  "s.depth = 768;"
+  "s.depth = fpv_usb_depth();"
+  _RADIO_PATCHED "${_RADIO_PATCHED}")
 set(PATCHED_RADIO "${CMAKE_CURRENT_BINARY_DIR}/patched/radio.cpp")
 
-file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/patched")
 file(CONFIGURE OUTPUT "${PATCHED_WATCH_ANALOG}" CONTENT "${_WATCH_ANALOG_PATCHED}" @ONLY)
 file(CONFIGURE OUTPUT "${PATCHED_RADIO}" CONTENT "${_RADIO_PATCHED}" @ONLY)
 
@@ -178,13 +203,9 @@ add_library(kepyur_radio STATIC
   "${KEPYUR_DIR}/native/radio/rules.cpp"
   "${KEPYUR_DIR}/native/radio/blind_spot_repair.cpp"
   "${CORES_SRC}"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.cpp"
 )
-target_include_directories(kepyur_radio PUBLIC
-  "${KEPYUR_DIR}/native/radio"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/platform"
-)
-target_link_libraries(kepyur_radio PUBLIC kepyur_dsp hdz_dsp wsdrcore Threads::Threads)
+target_include_directories(kepyur_radio PUBLIC "${KEPYUR_DIR}/native/radio")
+target_link_libraries(kepyur_radio PUBLIC kepyur_dsp hdz_dsp wsdrcore fpv_hooks Threads::Threads)
 target_compile_options(kepyur_radio PRIVATE -O2 -Wall -Wextra)
 set_source_files_properties("${PATCHED_WATCH_ANALOG}" PROPERTIES
   COMPILE_OPTIONS "-include;${CMAKE_CURRENT_SOURCE_DIR}/src/platform/picture_hooks.h")
