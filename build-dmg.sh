@@ -1,6 +1,6 @@
 APP="build/FPV Display.app"
 STAGE="dmg-stage"
-DMG="dist/FPVDisplay1.0.0.dmg"
+DMG="dist/FPVDisplay1.0.1.dmg"
 
 rm -rf "$STAGE" && mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"

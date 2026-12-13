@@ -2,6 +2,7 @@
 // USB adapter discovery, friendly model naming, and macOS USB 2 -> USB 3 switch helper.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -32,7 +33,9 @@ std::string known_adapter_model(uint16_t vid, uint16_t pid, uint16_t rtl_pid);
 
 // If the specified 8822BU adapter is currently at USB 2, request a register-only USB 3 switch
 // and wait for macOS/OS re-enumeration (which often moves the device onto the USB 3 root hub port).
-// Returns true if an adapter is present afterwards (filling updated_out if non-null).
-bool ensure_adapter_usb3(const UsbAdapterInfo &target, UsbAdapterInfo *updated_out = nullptr);
+// Uses an async bounded NO_PDN_CHIPOFF write + watchdog so macOS libusb/IOKit disconnect races
+// cannot hang startup. Returns true if an adapter is present afterwards (filling updated_out if non-null).
+bool ensure_adapter_usb3(const UsbAdapterInfo &target, UsbAdapterInfo *updated_out = nullptr,
+                         const std::atomic<bool> *cancel = nullptr);
 
 }  // namespace fpv

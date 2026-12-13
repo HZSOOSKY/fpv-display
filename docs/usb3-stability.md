@@ -75,3 +75,11 @@ stream: stray bank 1697 part 0 len 5717: e0 3f 00 80 ...
   1. 別の USB-C ポート、または別の USB 3.0（5Gbps）対応ハブ／変換ケーブルを試す。
   2. ノート PC の場合は AC 給電接続時・セルフパワーハブでの挙動を確認する。
   3. どうしても相性の悪いホストで使う場合は `--unwedge-us 100` を指定すると、ストールによる 200 ms フリーズを抑えられます。
+
+---
+
+## 6. macOS での USB 2 → USB 3 切替時の起動フリーズ対策（v1.0.1）
+
+- アダプターを挿し直した直後は USB 2 で認識されるため、起動時に `NO_PDN_CHIPOFF`（`0xc4 |= BIT17`）を書き込んで USB 3 へ再列挙させます。
+- macOS の Darwin `libusb`（IOKit）では、この即時切断が同期 `libusb_control_transfer()` や直後の `libusb_release_interface()` / `libusb_close()` / `libusb_exit()` と競合して無限待機することがありました。
+- [src/usb_devices.cpp](../src/usb_devices.cpp) で `NO_PDN_CHIPOFF` 送信を非同期＋上限 300 ms 化し、切断後の `libusb_release_interface()` 省略と 2.5 秒ウォッチドッグ（＋[src/main.cpp](../src/main.cpp) 側のキャンセル可能な終了処理）を入れることで解消しています。

@@ -403,6 +403,7 @@ int main(int argc, char **argv) {
   // Async adapter open so the macOS window stays responsive during the ~2-4s chip bring-up.
   std::atomic<bool> opening_flag{false};
   std::atomic<bool> open_done{false};
+  std::atomic<bool> quit_flag{false};
   std::mutex open_err_m;
   std::string open_err_text;
   std::string open_adapter_name;
@@ -453,13 +454,29 @@ int main(int argc, char **argv) {
         if (has_chosen) {
           if (opt.auto_usb3) {
             fpv::UsbAdapterInfo updated;
-            if (fpv::ensure_adapter_usb3(chosen, &updated)) chosen = updated;
+            if (fpv::ensure_adapter_usb3(chosen, &updated, &quit_flag)) {
+              chosen = updated;
+            } else if (!quit_flag.load()) {
+              // Re-enumeration timed out on the old USB 2 port; fall back to scanning for any matching adapter.
+              chosen.bus = -1;
+              chosen.port.clear();
+            }
+          }
+          if (quit_flag.load()) {
+            opening_flag = false;
+            open_done = true;
+            return;
           }
           fpv_set_target_usb(chosen.rtl_pid, chosen.bus, chosen.port);
           std::lock_guard<std::mutex> lk(open_err_m);
           open_adapter_name = chosen.model_name + (chosen.superspeed ? " (USB 3)" : " (USB 2)");
         } else {
           fpv_set_target_usb(wsdr::kPid8812bu, -1, {});
+        }
+        if (quit_flag.load()) {
+          opening_flag = false;
+          open_done = true;
+          return;
         }
         radio.open(-1);
         radio.set_diversity(opt.diversity);
@@ -916,14 +933,31 @@ int main(int argc, char **argv) {
     if (!have_update) SDL_Delay(4);
   }
 
+  quit_flag.store(true);
   persist_config();
   dvr.stop();
-  if (open_thread.joinable()) open_thread.join();
-  radio.close();
+  bool open_joined = true;
+  if (open_thread.joinable()) {
+    // Wait briefly for open_thread to finish; never freeze shutdown if macOS IOKit/libusb is busy.
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(600);
+    while (opening_flag.load() && std::chrono::steady_clock::now() < dl) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!opening_flag.load()) {
+      open_thread.join();
+    } else {
+      open_thread.detach();
+      open_joined = false;
+    }
+  }
+  if (open_joined) {
+    radio.close();
+  }
   if (video_tex) SDL_DestroyTexture(video_tex);
   if (snow_tex) SDL_DestroyTexture(snow_tex);
   SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);
   SDL_Quit();
+  if (!open_joined) std::_Exit(0);
   return 0;
 }
