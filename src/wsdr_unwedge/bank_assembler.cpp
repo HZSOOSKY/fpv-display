@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 
@@ -67,6 +68,7 @@ uint8_t BankAssembler::synth_fill(int bank, size_t i) {
 BankAssembler::BankAssembler(const StreamCfg &c, StreamStats &st)
     : _c(c),
       _st(st),
+      _log_events(std::getenv("FPV_STREAM_LOG") != nullptr),
       _period5(512u << (c.la.rate_sel + c.clk_shift)),
       _guard5(c.guard_us * 5),
       _lost_limit(std::max<uint32_t>(8, kLostRunUs * 5 / _period5)),
@@ -83,10 +85,13 @@ int32_t BankAssembler::adc_back5(size_t at) const {
 }
 
 void BankAssembler::stray(const uint8_t *p, int n) {
-  if (_st.strays < 8) {
-    std::fprintf(stderr, "stream: stray bank %u part %d len %d:", _seq, _part, n);
-    for (int i = 0; i < std::min(n, 24); i++) std::fprintf(stderr, " %02x", p[i]);
-    std::fprintf(stderr, "\n");
+  if (_log_events && _st.strays < 8) {
+    char line[256];
+    int pos = std::snprintf(line, sizeof line, "stream: stray bank %u part %d len %d:", _seq, _part, n);
+    for (int i = 0; i < std::min(n, 24) && pos > 0 && static_cast<size_t>(pos + 4) < sizeof line; i++) {
+      pos += std::snprintf(line + pos, sizeof line - static_cast<size_t>(pos), " %02x", p[i]);
+    }
+    std::fprintf(stderr, "%s\n", line);
   }
   _st.strays++;
   if (++_strays_here > Stream8822b::kMaxStrays) {
@@ -129,7 +134,7 @@ void BankAssembler::mid_drop(const std::string &why) {
   lost(1);
   _mid_drops++;
   if (_drop_why.empty()) _drop_why = why;
-  if (_mid_drops <= 4 || _mid_drops % 50 == 0) {
+  if (_log_events && (_mid_drops <= 4 || _mid_drops % 50 == 0)) {
     std::fprintf(stderr, "stream: bank %u %s, dropped (%u this run)\n", _seq, why.c_str(), _mid_drops);
   }
 }
@@ -142,7 +147,7 @@ void BankAssembler::drop(const std::string &why) {
   if (_seq >= Stream8822b::kStartGraceBanks) {
     mid_drop(why);
   } else if (_start_late_skips++ < 4) {
-    std::fprintf(stderr, "stream: bank %u %s at the start of the run, dropped\n", _seq, why.c_str());
+    if (_log_events) std::fprintf(stderr, "stream: bank %u %s at the start of the run, dropped\n", _seq, why.c_str());
   }
 }
 
@@ -190,14 +195,14 @@ bool BankAssembler::count_from(const TrailerStamps &ts, bool must) {
   }
 
   if (is == Is::Skipped) {
-    if (ts.skipped <= 8 || ts.skipped % 500 < jump) {
+    if (_log_events && (ts.skipped <= 8 || ts.skipped % 500 < jump)) {
       std::fprintf(stderr, "stream: bank %u: the chip skipped %u bank(s) it was too late for (%u this run)\n",
                    ts.seq, jump, ts.skipped);
     }
     _seq = ts.seq;
   } else if (is == Is::Ahead) {
     _resyncs++;
-    if (_resyncs <= 4 || _resyncs % 50 == 0) {
+    if (_log_events && (_resyncs <= 4 || _resyncs % 50 == 0)) {
       std::fprintf(stderr, "stream: bank %u: the count was at %u, %u bank(s) went by unseen (%u slips this run)\n",
                    ts.seq, _seq, jump, _resyncs);
     }
@@ -218,7 +223,7 @@ bool BankAssembler::count_from(const TrailerStamps &ts, bool must) {
 
   _st.skipped = ts.skipped;
   if (pulses) {
-    if (pulses_total <= 3 || pulses_total % 200 == 0) {
+    if (_log_events && (pulses_total <= 3 || pulses_total % 200 == 0)) {
       std::fprintf(stderr,
                    "stream: bank %u: the chip pulsed its RX DMA to free a stuck packet (%u this run, "
                    "%u packets mended), bank ended %.0f us after due\n",
@@ -238,9 +243,11 @@ bool BankAssembler::trailer(const uint8_t *pkt) {
 
   if (!stamps_sane(ts)) {
     if (_bogus_stamps++ < 8 || _bogus_stamps % 100 == 0) {
-      std::fprintf(stderr,
-                   "stream: bank %u: bogus trailer stamp, dropped (%u this run): due %08x, start %08x, end %08x\n",
-                   _seq, _bogus_stamps, ts.target5, ts.start5, ts.end5);
+      if (_log_events) {
+        std::fprintf(stderr,
+                     "stream: bank %u: bogus trailer stamp, dropped (%u this run): due %08x, start %08x, end %08x\n",
+                     _seq, _bogus_stamps, ts.target5, ts.start5, ts.end5);
+      }
     }
     if (!_c.drop_late) throw std::runtime_error("bank " + std::to_string(_seq) + ": bogus trailer stamp");
     if (!_late) {
@@ -281,7 +288,7 @@ bool BankAssembler::trailer(const uint8_t *pkt) {
       _late = true;
       if (_drop_why.empty()) _drop_why = late_why;
       if (_start_late_skips++ < 4) {
-        std::fprintf(stderr, "stream: bank %u %s at the start of the run, dropped\n", _seq, late_why.c_str());
+        if (_log_events) std::fprintf(stderr, "stream: bank %u %s at the start of the run, dropped\n", _seq, late_why.c_str());
       }
     } else if (!_late) {
       mid_drop(late_why);
@@ -345,9 +352,11 @@ bool BankAssembler::feed(const uint8_t *data, int len) {
           std::memcmp(_mend.data(), _mend.data() + k, static_cast<size_t>(kFull - k)) == 0) {
         _mended++;
         if (k != 8192 && (++_odd_k <= 4 || _odd_k % 50 == 0)) {
-          std::fprintf(stderr,
-                       "stream: bank %u part %d: packet came with its first %d bytes twice, mended (%u such this run)\n",
-                       _seq, _part, k, _odd_k);
+          if (_log_events) {
+            std::fprintf(stderr,
+                         "stream: bank %u part %d: packet came with its first %d bytes twice, mended (%u such this run)\n",
+                         _seq, _part, k, _odd_k);
+          }
         }
       } else {
         drop_cut();
@@ -395,7 +404,7 @@ bool BankAssembler::feed(const uint8_t *data, int len) {
     } else if (at_start) {
       if (_drop_why.empty()) _drop_why = "short (" + std::to_string(_part) + " of 4 parts)";
       if (_start_late_skips++ < 4) {
-        std::fprintf(stderr, "stream: bank %u short (%d of 4 parts) at the start of the run, dropped\n", _seq, _part);
+        if (_log_events) std::fprintf(stderr, "stream: bank %u short (%d of 4 parts) at the start of the run, dropped\n", _seq, _part);
       }
     } else if (!_late) {
       mid_drop("short (" + std::to_string(_part) + " of 4 parts)");
@@ -404,7 +413,7 @@ bool BankAssembler::feed(const uint8_t *data, int len) {
     end_bank();
     if (!placed) {
       _resyncs++;
-      if (_resyncs <= 4 || _resyncs % 50 == 0) {
+      if (_log_events && (_resyncs <= 4 || _resyncs % 50 == 0)) {
         std::fprintf(stderr,
                      "stream: bank %u: short bank trailer numbered %u did not match count (%u slips this run)\n",
                      _seq - 1, ts.seq, _resyncs);
@@ -417,8 +426,10 @@ bool BankAssembler::feed(const uint8_t *data, int len) {
   if (_part >= 1 && len == kData && std::memcmp(data, _data_desc, 12) == 0 &&
       std::memcmp(data + 24, _bank.data() + chunk_off(_part - 1), Stream8822b::kChunk) == 0) {
     if (++_again <= 4 || _again % 50 == 0) {
-      std::fprintf(stderr, "stream: bank %u part %d: duplicate data packet skipped (%u such this run)\n", _seq, _part,
-                   _again);
+      if (_log_events) {
+        std::fprintf(stderr, "stream: bank %u part %d: duplicate data packet skipped (%u such this run)\n", _seq, _part,
+                     _again);
+      }
     }
     stray(data, len);
     return false;

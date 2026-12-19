@@ -13,6 +13,7 @@
 #include "bank_assembler.h"
 #include "channels.h"
 #include "config.h"
+#include "dropout_conceal.h"
 #include "picture_hooks.h"
 #include "recorder.h"
 #include "status_parse.h"
@@ -408,6 +409,109 @@ static void test_bank_assembler_unwedge_and_recovery() {
   assert(as.info().seq == 16);
 }
 
+static void test_dropout_concealer() {
+  std::vector<uint8_t> zeros(65536, 0);
+  assert(fpv::DropoutConcealer::is_zero_bank(zeros));
+  std::vector<uint8_t> live(65536, 0);
+  live[32768] = 0x5a;
+  assert(!fpv::DropoutConcealer::is_zero_bank(live));
+
+  // Build a synthetic locked NTSC FrontEnd to verify even-line-delay concealment.
+  kp::FrontEnd fe(40e6, 0.0, [](const kp::Frame &) {});
+  fpv::DropoutConcealer dc;
+  dc.sync_stream(&fe, 1);
+  // While acquiring, concealment must refuse to activate.
+  std::vector<float> out;
+  assert(!dc.try_conceal(fe.stats(), fe.fs_demod(), 40e6, 65536, out));
+  // Feed clean synthetic NTSC sync pulses (~70 ms at 20 MS/s) so decoder acquires.
+  const double fs = 20e6;
+  const double T = 63.5556e-6 * fs;  // ~1271.11 samples
+  const int hs = static_cast<int>(4.7e-6 * fs);
+  std::vector<float> blk(4096);
+  uint64_t sample = 0;
+  for (int b = 0; b < 360; b++) {
+    for (size_t i = 0; i < blk.size(); i++, sample++) {
+      const double pos = std::fmod(static_cast<double>(sample), T);
+      blk[i] = (pos < hs) ? -3.2f : (pos < 10.0e-6 * fs) ? -1.4f : 0.2f;
+    }
+    fe.decode(blk);
+    dc.push_clean(blk);
+  }
+  const kp::DecoderStats locked_st = fe.stats();
+  assert(!locked_st.acquiring);
+  assert(dc.try_conceal(locked_st, fe.fs_demod(), 40e6, 65536, out));
+  assert(out.size() == 4096);
+  assert(dc.concealed_banks() == 1);
+  // Exceeding kMaxConsecutiveBanks stops concealment so genuine signal loss is not masked.
+  for (unsigned k = 1; k < fpv::DropoutConcealer::kMaxConsecutiveBanks; k++) {
+    assert(dc.try_conceal(locked_st, fe.fs_demod(), 40e6, 65536, out));
+  }
+  assert(!dc.try_conceal(locked_st, fe.fs_demod(), 40e6, 65536, out));
+
+  // Verify per-thread bad-sample prefix handoff and Windows auto unwedge default.
+  assert(fpv_take_decode_bad_prefix() == 0);
+  fpv_set_decode_bad_prefix(4096);
+  assert(fpv_take_decode_bad_prefix() == 4096);
+  assert(fpv_take_decode_bad_prefix() == 0);
+#ifdef _WIN32
+  fpv_set_usb_unwedge_us(-1);
+  assert(fpv_effective_unwedge_us(true) == 500u);
+#endif
+
+  // End-to-end pixel-domain temporal row hold test: generate bright NTSC fields with VSync,
+  // then inject a dark corrupted block tagged via fpv_set_decode_bad_prefix() and verify
+  // that affected rows hold the prior field's bright pixels instead of flashing dark.
+  std::vector<uint8_t> last_frame;
+  int last_w = 0, last_h = 0;
+  int frames_seen = 0;
+  kp::FrontEnd fe_hold(40e6, 0.0, [&](const kp::Frame &f) {
+    if (!f.finished()) return;
+    frames_seen++;
+    last_w = f.width;
+    last_h = f.height;
+    last_frame.assign(f.data, f.data + static_cast<size_t>(f.width) * f.height * 4);
+  }, kp::DecoderOpts{}, kp::PictureOpts{.comb = true, .smooth_lines = true, .strips = false});
+
+  const double line_len = 63.5556e-6 * fs;
+  const int field_lines = 262;
+  auto synth_field = [&](int parity, float active_mhz, int bad_block_idx, float bad_mhz) {
+    const size_t total_samples = static_cast<size_t>(std::llround((field_lines + (parity ? 0.5 : 0.5)) * line_len));
+    std::vector<float> buf(4096);
+    int blk_idx = 0;
+    for (size_t off = 0; off < total_samples; off += buf.size(), blk_idx++) {
+      const size_t n = std::min(buf.size(), total_samples - off);
+      buf.resize(n);
+      const bool is_bad = (blk_idx == bad_block_idx);
+      for (size_t i = 0; i < n; i++) {
+        const double s = static_cast<double>(off + i);
+        const int ln = static_cast<int>(s / line_len);
+        const double pos_us = std::fmod(s, line_len) / fs * 1e6;
+        if (ln >= 3 && ln < 6) {
+          // VSync broad pulses (two 27 us low pulses per line).
+          const double hpos = std::fmod(pos_us, 31.7778);
+          buf[i] = (hpos < 27.0) ? -3.2f : -1.4f;
+        } else if (pos_us < 4.7) {
+          buf[i] = -3.2f;
+        } else if (pos_us < 10.0) {
+          buf[i] = -1.4f;
+        } else {
+          buf[i] = is_bad ? bad_mhz : active_mhz;
+        }
+      }
+      if (is_bad) fpv_set_decode_bad_prefix(static_cast<uint32_t>(n));
+      fe_hold.decode(buf);
+    }
+  };
+  // Acquire and populate clean bright fields (active_mhz = +1.8 MHz -> bright grey/white).
+  for (int f = 0; f < 10; f++) synth_field(f & 1, 1.8f, -1, 1.8f);
+  assert(frames_seen >= 4 && last_w == 720 && last_h > 400);
+  const uint64_t rows_before = fpv_concealed_row_count();
+  // Inject a black block (-1.4 MHz) mid-field (block 40) tagged as bad; rows must hold bright pixels!
+  synth_field(0, 1.8f, 40, -1.4f);
+  synth_field(1, 1.8f, -1, 1.8f);
+  assert(fpv_concealed_row_count() > rows_before);
+}
+
 int main() {
   test_channels();
   test_status_parse_analog();
@@ -416,6 +520,7 @@ int main() {
   test_user_config();
   test_usb_adapter_formatting();
   test_bank_assembler_unwedge_and_recovery();
+  test_dropout_concealer();
   std::printf("fpv_unit_tests: all checks passed\n");
   return 0;
 }

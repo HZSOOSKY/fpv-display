@@ -106,6 +106,35 @@ void tune_usb3_link(Session &s, Reg &r) {
   }
 }
 
+#ifdef _WIN32
+// Enable WinUSB RAW_IO policy on bulk-IN EP 0x84 during continuous streaming (all InOrderReader
+// transfers are 16384 B, an exact multiple of 512/1024 B MaxPacketSize). Without RAW_IO, WinUSB
+// serializes bulk-IN reads internally and causes periodic bank overruns / dropped frames on USB 3.
+struct WinUsbRawIoGuard {
+  libusb_device_handle *h = nullptr;
+  bool active = false;
+  explicit WinUsbRawIoGuard(libusb_device_handle *handle) : h(handle) {
+    static std::atomic<bool> logged{false};
+    const int sup = libusb_endpoint_supports_raw_io(h, 0x84);
+    int rc = -99;
+    if (sup > 0) {
+      rc = libusb_endpoint_set_raw_io(h, 0x84, 1);
+      active = (rc == 0);
+    }
+    if (!logged.exchange(true)) {
+      const int max_sz = (sup > 0) ? libusb_get_max_raw_io_transfer_size(h, 0x84) : 0;
+      std::fprintf(stderr, "stream: WinUSB RAW_IO on EP 0x84: supported=%d set=%d max_transfer=%d\n",
+                   sup, rc, max_sz);
+    }
+  }
+  ~WinUsbRawIoGuard() {
+    if (active && h) {
+      libusb_endpoint_set_raw_io(h, 0x84, 0);
+    }
+  }
+};
+#endif
+
 }  // namespace
 
 StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const BankInfo &)> &on_bank,
@@ -121,6 +150,9 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
   LaRingCfg la_cfg = _c.la;
   la_cfg.filter_rx = false;
   Cpu8822b cpu(r);
+#ifdef _WIN32
+  std::optional<WinUsbRawIoGuard> raw_io_guard;
+#endif
   InOrderReader rd(_s.handle(), _s.context(), _c.depth);
   const uint32_t period5 = 512u << (_c.la.rate_sel + _c.clk_shift);
   const int32_t guard5 = _c.guard_us * 5;
@@ -286,17 +318,28 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
   bool got_first = false;
   try {
     tune_usb3_link(_s, r);
+#ifdef _WIN32
+    raw_io_guard.emplace(_s.handle());
+#endif
     rx.emplace(r);
     la.snapshot();
     start();
 
     BankAssembler as(_c, st);
+    const bool log_stats = (std::getenv("FPV_USB_STATS") != nullptr);
+    uint64_t stat_banks = 0, stat_prev_drops = 0, stat_prev_skips = 0, stat_prev_strays = 0;
+    unsigned stat_prev_pulses = 0, stat_prev_mended = 0;
+    double stat_late_sum = 0, stat_ship_sum = 0, stat_end_sum = 0;
+    double stat_late_max = -1e9, stat_ship_max = 0, stat_end_max = -1e9;
+    double stat_wait_max_us = 0, stat_feed_max_us = 0, stat_rel_max_us = 0, stat_gain_max_us = 0, stat_bank_max_us = 0;
+    auto stat_t0 = clk::now();
     for (;;) {
       const bool first = as.seq() == 0 && as.part() == 0;
       if (stop && *stop && as.part() == 0 && !as.holding()) break;
 
       InOrderReader::Done d;
       const bool retry = first && !as.holding() && st.start_retries < kStartRetries;
+      const auto t_wait0 = log_stats ? clk::now() : clk::time_point{};
       if (!next(d, retry ? first_ms : _c.pkt_timeout_ms)) {
         if (stop && *stop) break;
         if (as.holding()) {
@@ -321,6 +364,12 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
         throw std::runtime_error("no packet within timeout (bank " + std::to_string(as.seq()) + " part " +
                                  std::to_string(as.part()) + ")" + why);
       }
+      const auto t_feed0 = log_stats ? clk::now() : clk::time_point{};
+      double wait_us = 0;
+      if (log_stats && got_first) {
+        wait_us = std::chrono::duration<double, std::micro>(t_feed0 - t_wait0).count();
+        if (wait_us > stat_wait_max_us) stat_wait_max_us = wait_us;
+      }
 
       if (!got_first) {
         got_first = true;
@@ -330,13 +379,73 @@ StreamStats Stream8822b::run(const std::function<bool(const uint8_t *, const Ban
         throw std::runtime_error("bulk-IN status " + std::to_string(d.status));
       }
       const bool whole = as.feed(d.data, d.len);
+      const auto t_rel0 = log_stats ? clk::now() : clk::time_point{};
       rd.release();
+      if (log_stats) {
+        const auto t_rel1 = clk::now();
+        const double feed_us = std::chrono::duration<double, std::micro>(t_rel0 - t_feed0).count();
+        const double rel_us = std::chrono::duration<double, std::micro>(t_rel1 - t_rel0).count();
+        if (feed_us > stat_feed_max_us) stat_feed_max_us = feed_us;
+        if (rel_us > stat_rel_max_us) stat_rel_max_us = rel_us;
+      }
       if (!whole) continue;
 
       BankInfo bi = as.info();
+      if (log_stats) {
+        stat_banks++;
+        stat_late_sum += bi.late_us;
+        stat_ship_sum += bi.ship_us;
+        stat_end_sum += bi.end_us;
+        stat_late_max = std::max(stat_late_max, bi.late_us);
+        stat_ship_max = std::max(stat_ship_max, bi.ship_us);
+        stat_end_max = std::max(stat_end_max, bi.end_us);
+        if ((stat_banks & 1023u) == 0) {
+          const auto now_st = clk::now();
+          if (now_st - stat_t0 >= std::chrono::seconds(2)) {
+            const double inv = 1.0 / static_cast<double>(stat_banks);
+            std::fprintf(stderr,
+                         "stream-stat: banks=%llu drops=+%llu skips=+%u strays=+%llu pulses=+%u mend=+%u | "
+                         "late=%.1f/%.1f ship=%.1f/%.1f end=%.1f/%.1f | "
+                         "max_us wait=%.0f feed=%.0f rel=%.0f gain=%.0f bank=%.0f (depth=%zu)\n",
+                         static_cast<unsigned long long>(stat_banks),
+                         static_cast<unsigned long long>(st.drops - stat_prev_drops),
+                         st.skipped - static_cast<uint32_t>(stat_prev_skips),
+                         static_cast<unsigned long long>(st.strays - stat_prev_strays),
+                         as.rx_pulses() - stat_prev_pulses,
+                         as.mended() - stat_prev_mended,
+                         stat_late_sum * inv, stat_late_max,
+                         stat_ship_sum * inv, stat_ship_max,
+                         stat_end_sum * inv, stat_end_max,
+                         stat_wait_max_us, stat_feed_max_us, stat_rel_max_us, stat_gain_max_us, stat_bank_max_us,
+                         rd.depth());
+            stat_banks = 0;
+            stat_prev_drops = st.drops;
+            stat_prev_skips = st.skipped;
+            stat_prev_strays = st.strays;
+            stat_prev_pulses = as.rx_pulses();
+            stat_prev_mended = as.mended();
+            stat_late_sum = stat_ship_sum = stat_end_sum = 0;
+            stat_late_max = -1e9;
+            stat_ship_max = 0;
+            stat_end_max = -1e9;
+            stat_wait_max_us = stat_feed_max_us = stat_rel_max_us = stat_gain_max_us = stat_bank_max_us = 0;
+            stat_t0 = now_st;
+          }
+        }
+      }
       bi.igi = bank_gain(bi.seq);
+      const auto t_gain0 = log_stats ? clk::now() : clk::time_point{};
       if (live) live_gain(bi.seq);
-      if (!on_bank(as.bank(), bi)) break;
+      const auto t_bank0 = log_stats ? clk::now() : clk::time_point{};
+      const bool cont = on_bank(as.bank(), bi);
+      if (log_stats) {
+        const auto t_bank1 = clk::now();
+        const double gain_us = std::chrono::duration<double, std::micro>(t_bank0 - t_gain0).count();
+        const double bank_us = std::chrono::duration<double, std::micro>(t_bank1 - t_bank0).count();
+        if (gain_us > stat_gain_max_us) stat_gain_max_us = gain_us;
+        if (bank_us > stat_bank_max_us) stat_bank_max_us = bank_us;
+      }
+      if (!cont) break;
     }
   } catch (const std::exception &e) {
     st.error = e.what();

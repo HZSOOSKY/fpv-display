@@ -73,6 +73,7 @@ private:
 
   const StreamCfg &_c;
   StreamStats &_st;
+  const bool _log_events;
   const uint32_t _period5;
   const int32_t _guard5;
   const uint32_t _lost_limit;

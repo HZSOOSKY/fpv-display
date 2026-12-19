@@ -4,6 +4,14 @@
 
 #include <SDL3/SDL.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <mmsystem.h>
+#include <tlhelp32.h>
+#include <unordered_set>
+#include "platform/win32_rt.h"
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -56,7 +64,7 @@ struct AppOptions {
   bool comb = true;
   bool smooth_lines = true;
   bool undc = true;
-  bool strips = true;
+  bool strips = false;  // Complete-field presentation avoids mid-field interlace tearing under VSync; toggle with L.
   int rate_msps = 40;
   bool hud_visible = true;
   bool fullscreen = false;
@@ -67,7 +75,11 @@ struct AppOptions {
   int device_index = -1;
   int usb_bus = -1;
   std::string usb_port;
+#ifdef _WIN32
+  int usb_depth = 256;
+#else
   int usb_depth = 768;
+#endif
   unsigned usb_timeout_ms = 200;
   int usb_unwedge_us = -1;  // -1=auto (100 us after first wedge), 0=off, >0=explicit us
   bool allow_fallback = false;
@@ -93,7 +105,7 @@ void print_usage(const char *prog) {
                "  --device <index>            Open the N-th adapter from --list-devices\n"
                "  --bus <N> --port <P>        Open a specific USB bus and port path (e.g. --bus 2 --port 2.2)\n"
                "  --no-usb3-switch            Skip automatic USB 2 -> USB 3 mode switch\n"
-               "  --usb-depth <N>             USB bulk-IN transfer queue depth 32..1024 (default: 768)\n"
+               "  --usb-depth <N>             USB bulk-IN transfer queue depth 32..1024 (default: 256 Win / 768 other)\n"
                "  --usb-timeout <ms>          USB packet stall timeout 20..1000 ms (default: 200)\n"
                "  --unwedge-us <auto|0|us>    On-chip C2H RX-DMA unwedge pulse wait (default: auto)\n"
                "  --allow-fallback            Allow auto fallback from 40 MS/s to 20 MS/s on stalls\n"
@@ -313,17 +325,35 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+#ifdef _WIN32
+  // Buffer stderr in memory so diagnostic/kepyur logs never block real-time USB/DSP/decode threads
+  // on synchronous UCRT WriteFile flushes; the low-priority GUI loop flushes stderr periodically.
+  std::setvbuf(stderr, nullptr, _IOFBF, 65536);
+  timeBeginPeriod(1);
+  // Activate High Performance power plan while streaming (disables PCIe ASPM L0s/L1 & prevents CPU/FCLK
+  // throttling on AMD/Intel xHCI), automatically restoring the user's original power plan on exit.
+  fpv::WinPowerBoostGuard win_power_guard;
+  // HIGH_PRIORITY_CLASS keeps USB/DSP well above normal desktop workloads, while lowering the
+  // lightweight 60 Hz SDL render loop to BELOW_NORMAL (prio 12) so it never preempts DSP (13) or USB (15).
+  SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+
   SDL_Window *window = nullptr;
   SDL_Renderer *renderer = nullptr;
   if (!SDL_CreateWindowAndRenderer("FPV Display (RTL8812BU / Archer T3U Plus)", 1024, 768,
                                    SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY,
                                    &window, &renderer)) {
     std::fprintf(stderr, "SDL_CreateWindowAndRenderer failed: %s\n", SDL_GetError());
+#ifdef _WIN32
+    timeEndPeriod(1);
+#endif
     SDL_Quit();
     return 1;
   }
   // Low-latency presentation: adaptive vsync or vsync 1 to avoid tearing while keeping frame queue minimal.
-  if (!SDL_SetRenderVSync(renderer, 1)) {
+  bool vsync_active = SDL_SetRenderVSync(renderer, 1);
+  if (!vsync_active) {
     SDL_SetRenderVSync(renderer, 0);
   }
   if (opt.fullscreen) SDL_SetWindowFullscreen(window, true);
@@ -478,7 +508,61 @@ int main(int argc, char **argv) {
           open_done = true;
           return;
         }
+#ifdef _WIN32
+        auto snap_process_tids = []() {
+          std::unordered_set<DWORD> tids;
+          const DWORD pid = GetCurrentProcessId();
+          HANDLE h = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+          if (h != INVALID_HANDLE_VALUE) {
+            THREADENTRY32 te{};
+            te.dwSize = sizeof(te);
+            if (Thread32First(h, &te)) {
+              do {
+                if (te.th32OwnerProcessID == pid) tids.insert(te.th32ThreadID);
+              } while (Thread32Next(h, &te));
+            }
+            CloseHandle(h);
+          }
+          return tids;
+        };
+        const auto tids_before_open = snap_process_tids();
+#endif
         radio.open(-1);
+#ifdef _WIN32
+        // Wait briefly for kepyur threads to self-configure, then promote libusb's internal
+        // windows_iocp_thread (created inside radio.open() -> libusb_init()) to TIME_CRITICAL.
+        // Wait: kepyur's dsp/decode threads are also created inside radio.open() and run at NORMAL,
+        // so promote ONLY the earliest newly created thread that didn't come from kepyur — actually
+        // libusb_init() creates windows_iocp_thread FIRST (during Session::open, ~2 s before dsp/decode
+        // threads are spawned!). Elevate threads created > 500 ms before radio.open() returned!
+        {
+          FILETIME now_ft{};
+          GetSystemTimeAsFileTime(&now_ft);
+          const ULONGLONG now_100ns =
+              (static_cast<ULONGLONG>(now_ft.dwHighDateTime) << 32) | now_ft.dwLowDateTime;
+          const auto tids_after = snap_process_tids();
+          int boosted = 0;
+          for (DWORD tid : tids_after) {
+            if (tids_before_open.count(tid)) continue;
+            HANDLE th = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_INFORMATION, FALSE, tid);
+            if (!th) continue;
+            FILETIME ct{}, et{}, kt{}, ut{};
+            if (GetThreadTimes(th, &ct, &et, &kt, &ut)) {
+              const ULONGLONG ct_100ns =
+                  (static_cast<ULONGLONG>(ct.dwHighDateTime) << 32) | ct.dwLowDateTime;
+              // libusb_init runs at the start of Session::open (~1.5-2.5s before radio.open returns),
+              // whereas kepyur's dsp/decode/worker threads are spawned right at the end of radio.open().
+              if (now_100ns > ct_100ns && (now_100ns - ct_100ns) > 5000000ULL) {
+                if (SetThreadPriority(th, THREAD_PRIORITY_TIME_CRITICAL)) boosted++;
+              }
+            }
+            CloseHandle(th);
+          }
+          if (boosted > 0) {
+            std::fprintf(stderr, "stream: elevated %d libusb IOCP thread(s) to TIME_CRITICAL\n", boosted);
+          }
+        }
+#endif
         radio.set_diversity(opt.diversity);
         radio.set_gain(opt.gain_db);
         radio.set_comb(opt.comb);
@@ -829,6 +913,9 @@ int main(int argc, char **argv) {
     // Poll radio status every 200 ms
     if (now_ms - last_status_ms >= 200) {
       last_status_ms = now_ms;
+#ifdef _WIN32
+      std::fflush(stderr);
+#endif
       if (radio.is_open()) {
         hud.status = fpv::parse_radio_status(radio.status_json());
         hud.pilots = radio.pilots();
@@ -927,10 +1014,13 @@ int main(int argc, char **argv) {
     }
 
     fpv::render_hud(renderer, win_w, win_h, dpi, hud, now_ms, &hit_boxes);
+    const uint64_t present_t0 = SDL_GetTicksNS();
     SDL_RenderPresent(renderer);
+    const uint64_t present_ns = SDL_GetTicksNS() - present_t0;
 
-    // Avoid busy-spinning when no frames are coming in
-    if (!have_update) SDL_Delay(4);
+    // Avoid busy-spinning only when VSync did not pace this frame (e.g. minimized window or VSync unavailable).
+    // Never delay after a VSync-blocked present, or 59.94 Hz NTSC vs 60 Hz VSync will skip frames and judder.
+    if (!have_update && (!vsync_active || present_ns < 2000000ULL)) SDL_Delay(4);
   }
 
   quit_flag.store(true);
@@ -957,6 +1047,9 @@ int main(int argc, char **argv) {
   if (snow_tex) SDL_DestroyTexture(snow_tex);
   SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);
+#ifdef _WIN32
+  timeEndPeriod(1);
+#endif
   SDL_Quit();
   if (!open_joined) std::_Exit(0);
   return 0;

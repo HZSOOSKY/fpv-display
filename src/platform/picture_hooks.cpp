@@ -90,8 +90,14 @@ unsigned fpv_effective_unwedge_us(bool superspeed) {
   const int configured = g_usb_unwedge_us.load(std::memory_order_relaxed);
   if (configured == 0) return 0;
   if (configured > 0) return static_cast<unsigned>(configured);
-  // Auto mode (-1): stay off on clean hosts; arm 100 us immediately once a wedge is seen.
+  // Auto mode (-1): on Windows USB 3 arm 500 us from start — high enough never to false-trigger on
+  // normal 100-350 us USB 3 jitter, while still freeing any genuine RTL8822B C2H wedge in 0.5 ms.
+  // On other hosts stay off until a wedge is observed.
+#ifdef _WIN32
+  return 500u;
+#else
   return g_c2h_wedge_seen.load(std::memory_order_relaxed) ? 100u : 0u;
+#endif
 }
 
 void fpv_note_c2h_wedge() { g_c2h_wedge_seen.store(true, std::memory_order_relaxed); }
@@ -103,3 +109,27 @@ void fpv_note_unwedge_pulse(uint64_t count) {
 }
 
 uint64_t fpv_unwedge_pulse_count() { return g_unwedge_pulses.load(std::memory_order_relaxed); }
+
+namespace {
+thread_local uint32_t tl_decode_bad_prefix = 0;
+std::atomic<uint64_t> g_concealed_rows{0};
+}  // namespace
+
+void fpv_set_decode_bad_prefix(uint32_t samples) { tl_decode_bad_prefix = samples; }
+
+uint32_t fpv_take_decode_bad_prefix() {
+  const uint32_t v = tl_decode_bad_prefix;
+  tl_decode_bad_prefix = 0;
+  return v;
+}
+
+void fpv_note_concealed_rows(uint64_t count) {
+  if (count) g_concealed_rows.fetch_add(count, std::memory_order_relaxed);
+}
+
+uint64_t fpv_concealed_row_count() { return g_concealed_rows.load(std::memory_order_relaxed); }
+
+bool fpv_conceal_disabled() {
+  static const bool off = (std::getenv("FPV_NO_CONCEAL") != nullptr);
+  return off;
+}

@@ -39,3 +39,11 @@ void fpv_note_c2h_wedge();
 bool fpv_c2h_wedge_seen();
 void fpv_note_unwedge_pulse(uint64_t count = 1);
 uint64_t fpv_unwedge_pulse_count();
+
+// Per-decode-thread bad-sample prefix (samples at start of the next FrontEnd::decode() block
+// originating from a concealed USB bank drop or post-drop FIR seam) for pixel-domain temporal row hold.
+void fpv_set_decode_bad_prefix(uint32_t samples);
+uint32_t fpv_take_decode_bad_prefix();
+void fpv_note_concealed_rows(uint64_t count = 1);
+uint64_t fpv_concealed_row_count();
+bool fpv_conceal_disabled();
